@@ -31,13 +31,9 @@ Results at beb1bdb:
 
 ## Open
 
-Corpus pairs that are still wrong (1 of 1069):
+Corpus pairs that are still wrong: none (1069/1069 right).
 
-| Pair | kentron | referee | OCCT | Symptom |
-|---|---|---|---|---|
-| 368_516 | 50.8 | 41.3 ± 1.3 | 41.4 | too much. The gear's hex bore is a slip fit on the motor's hex shaft (1.88e-3 gap, edge tolerance 2.4e-3). A section runs along the tolerant bore edge 568 within its tolerance and leaves a sliver; the face split then drops it. OCCT treats the edge as lying on the shaft face. `contact_from` requires a tolerant edge to weave across the surface, so it rejects this one. Making tolerant boundary edges count in `along_edge_on_both` did not help (50.9). |
-
-Fixed since beb1bdb (see Log): 385_615, 466_654, 552_654, 979_1004, 35_82, 428_589, 1024_1052, 996_1028, 1235_1352, 610_619, 101_132, 924_929, 1019_1046, 208_235.
+Fixed since beb1bdb (see Log): 385_615, 466_654, 552_654, 979_1004, 35_82, 428_589, 1024_1052, 996_1028, 1235_1352, 610_619, 101_132, 924_929, 1019_1046, 208_235, 368_516.
 
 Full benchmark at the second commit:
 - Interference: kentron's flag agrees with OCCT on 1461/1463 pairs. Both differences are overlaps OCCT misses, confirmed by sampling.
@@ -47,7 +43,7 @@ Full benchmark at the second commit:
 
 Other open items:
 - [ ] `sliced` (`intersect.rs`) takes a whole turn of u as 2π. A periodic B-spline face with another period (the spring in 1019_1046 has period 1) is traced as bounded. No case found where this changes a result, so it is left alone.
-- [ ] Corpus time is 36.3 s, against 33.9 s at v0.23 (it was 43.8 s at beb1bdb). Find what the fixes cost; the `each_region` retry is the main suspect.
+- [ ] Corpus time is 36.0 s, against 33.9 s at v0.23 (it was 43.8 s at beb1bdb). Find what the fixes cost; the `each_region` retry is the main suspect.
 - [ ] Volumes: 4 Taiyaki parts fall outside the band against OCCT adaptive, all under 6e-5 relative. Low priority.
 
 ## Not bugs
@@ -86,3 +82,11 @@ Other open items:
   - The face split took the two ends as different nodes and dropped both sections, so the face stayed whole.
   - Where only two section ends meet a vertex on a face, they are now joined in (u, v). This applies when they are within 10× the drift of the other operand's faces bearing them, and not across a seam.
   - Fixed 208_235 (0.12675 against OCCT's 0.12623). Corpus went from 1066 to 1068.
+- 2026-12-07: **Section ends a hair from where boundary pieces meet** (`split.rs` `snap_to_meeting`).
+  - In 368_516 the gear's hex bore is a slip fit on the motor's hex shaft. On a narrow cylinder strip of a gear tooth, two sections end at one vertex of the strip's tolerant edge (tolerance 2.4e-3):
+    - one crosses the strip;
+    - the other runs beside the edge, 2e-3 mm inside it, within its tolerance.
+  - Each section's end was a hair apart in (u, v) from the node where the edge's pieces meet: 5.6e-4 and 3.1e-5. The face split joins a lone end to its vertex's other node only when the vertex has just one other node, so here it dropped both sections. The strip stayed whole and two tooth solids lost a face: 50.8 against 41.4, with an open shell.
+  - Joining the ends in the split alone was not enough. The section beside the edge then left the node in exactly the edge piece's direction, so their order round the node, and the regions traced, came down to chance.
+  - Such an end now moves onto the one node near it where other arcs meet, and its departure is measured from there.
+  - Fixed 368_516 (41.434 against OCCT's 41.414: 15 solids and 115 faces, as OCCT has). Corpus: 1069/1069.

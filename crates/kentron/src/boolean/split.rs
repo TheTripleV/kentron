@@ -422,6 +422,7 @@ impl Graph {
         self.close_open_ends(fi, &mut arcs, pieces, &mut reps);
         self.snap_tolerant_ends(fi, &mut arcs, pieces);
         self.join_split_ends(fi, &mut arcs, pieces);
+        self.snap_to_meeting(fi, &mut arcs, pieces);
         self.split_degenerate_arcs(&mut arcs, pieces);
         arcs
     }
@@ -515,6 +516,53 @@ impl Graph {
                 continue;
             }
             arcs[moved].uv[k] = to;
+        }
+    }
+
+    /// Moves the end of a section on face `fi` met by no other arc there onto the one place
+    /// near it in (u, v) where other arcs meet at its vertex, its departure taken from
+    /// there: as where a section runs beside a tolerant edge of the face within its
+    /// tolerance, from where another crosses the face at the edge, each ending a hair apart
+    /// from where the edge's pieces meet. (The face's split joins such an end to the vertex's
+    /// other place only where that is the vertex's one other place; and its departure, as
+    /// it was, may be the same as that of the edge's piece beside it, the order of the two
+    /// round the vertex then left to chance.) Within the distance the split joins ends at.
+    fn snap_to_meeting(&self, fi: usize, arcs: &mut [ArcOnFace], pieces: &[Piece]) {
+        let face = &self.faces[fi];
+        let scale = face.bbox.0.distance(face.bbox.1).max(1.0);
+        let (eps, near) = ((1e-7 * scale).max(1e-6), 1e-3 * scale);
+        let dist = |p: Uv, q: Uv| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let mut at: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
+        for (i, a) in arcs.iter().enumerate() {
+            let p = &pieces[a.piece];
+            at.entry(p.start).or_default().push((i, 0));
+            at.entry(p.end).or_default().push((i, a.uv.len() - 1));
+        }
+        for ends in at.into_values() {
+            if ends.len() < 3 {
+                continue;
+            }
+            for &(a, k) in &ends {
+                let count = |arcs: &[ArcOnFace], uv: Uv| ends.iter().filter(|&&(b, j)| dist(arcs[b].uv[j], uv) <= eps).count();
+                let uv = arcs[a].uv[k];
+                let arc = &arcs[a];
+                if count(arcs, uv) != 1 || self.edges[pieces[arc.piece].edge].operand.is_some() || arc.along.is_some() || arc.pcurve.is_some() {
+                    continue;
+                }
+                let mut meeting: Vec<Uv> = Vec::new();
+                for &(b, j) in &ends {
+                    let q = arcs[b].uv[j];
+                    if dist(q, uv) <= near && count(arcs, q) >= 2 && !meeting.iter().any(|&m| dist(m, q) <= eps) {
+                        meeting.push(q);
+                    }
+                }
+                let [to] = meeting[..] else { continue };
+                let shift = [uv[0] - to[0], uv[1] - to[1]];
+                let arc = &mut arcs[a];
+                arc.uv[k] = to;
+                let leave = if k == 0 { &mut arc.leave_start } else { &mut arc.leave_end };
+                *leave = [leave[0] + shift[0], leave[1] + shift[1]];
+            }
         }
     }
 
