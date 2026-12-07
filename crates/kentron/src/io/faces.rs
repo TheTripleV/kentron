@@ -67,7 +67,19 @@ impl Gaps {
     /// Splits `edge` at `parameter` (by [`Model::split_edge`], in the faces read so far),
     /// noting it for the faces read after.
     fn split(&mut self, model: &mut Model, edge: EdgeId, parameter: f64) -> Result<(EdgeId, EdgeId)> {
-        let (curve, _, _) = model.edge_curve(Shape::from(edge)).ok_or_else(|| invalid(format!("{edge:?} has no curve")))?;
+        let Some((curve, _, _)) = model.edge_curve(Shape::from(edge)) else {
+            // (A degenerate edge at a pole or apex, made for a loop round it (see
+            // `add_missing_seam`), its pcurve only: its halves degenerate at the same vertex.)
+            let (a, b) = model.edge_vertices(Shape::from(edge));
+            if a.node != b.node {
+                return Err(invalid(format!("{edge:?} has no curve")));
+            }
+            let v = VertexId::try_from(a.node).expect("a vertex");
+            let tolerance = model.tolerance(Shape::from(edge));
+            let (h1, h2) = (model.add_edge(v, v, tolerance)?, model.add_edge(v, v, tolerance)?);
+            self.splits.insert(edge, (h1, h2, parameter));
+            return Ok((h1, h2));
+        };
         let point = curve.point(parameter);
         let vertex = model.add_vertex(point, crate::tolerance::LINEAR);
         let (h1, h2) = model.split_edge(edge, vertex, parameter)?;
@@ -77,6 +89,27 @@ impl Gaps {
         }
         self.splits.insert(edge, (h1, h2, parameter));
         Ok((h1, h2))
+    }
+
+    /// The coedge `c` split at its parameter `t`: the coedges standing for it, in its loop's
+    /// order. Where its edge was split already (by a face read before, or an earlier step for
+    /// this one), the half holding `t` is split; the others are kept as they are.
+    fn split_coedge(&mut self, model: &mut Model, c: Coedge, t: f64) -> Result<Vec<Coedge>> {
+        let parts = self.expand(vec![c]);
+        let Some(i) = parts.iter().position(|p| {
+            let (lo, hi) = (p.3.min(p.4), p.3.max(p.4));
+            let span = hi - lo;
+            t - lo > 1e-12 * span.max(1e-300) && hi - t > 1e-12 * span.max(1e-300)
+        }) else {
+            // (At a split already made: as it is.)
+            return Ok(parts);
+        };
+        let p = parts[i].clone();
+        let (h1, h2) = self.split(model, p.0, t)?;
+        let halves = if p.1 { vec![(h1, p.1, p.2.clone(), p.3, t), (h2, p.1, p.2, t, p.4)] } else { vec![(h2, p.1, p.2.clone(), t, p.4), (h1, p.1, p.2, p.3, t)] };
+        let mut out = parts;
+        out.splice(i..=i, halves);
+        Ok(out)
     }
 
     /// Widens the tolerances of an edge and its vertices to cover how far its pcurve on a
@@ -1159,8 +1192,7 @@ fn add_missing_seam(model: &mut Model, gaps: &mut Gaps, loops: &mut Vec<(bool, V
         });
         let Some((k, t)) = crossing else { return Ok(None) };
         let c = loops[j].1[k].clone();
-        let (h1, h2) = gaps.split(model, c.0, t)?;
-        let halves = if c.1 { [(h1, c.1, c.2.clone(), c.3, t), (h2, c.1, c.2, t, c.4)] } else { [(h2, c.1, c.2.clone(), t, c.4), (h1, c.1, c.2, c.3, t)] };
+        let halves = gaps.split_coedge(model, c, t)?;
         loops[j].1.splice(k..=k, halves);
     }
     let b = &loops[j].1;

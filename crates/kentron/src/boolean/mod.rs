@@ -731,6 +731,14 @@ fn run_with_sections(model: &mut Model, a: Shape, b: Shape, operation: Operation
             return Ok((r, s));
         }
     }
+    // (Or with every region classified by a point of its own: groups of them joined across
+    // an edge the other operand crosses unsplit lie on both sides of it. Taken where its
+    // shells close.)
+    if first.is_ok() || loose.is_ok() {
+        if let Ok((r, s, true)) = each_region(|| run_tolerant(model, a, b, operation)) {
+            return Ok((r, s));
+        }
+    }
     first.map(|(r, s, _)| (r, s))
 }
 
@@ -797,18 +805,39 @@ fn run_graph_on(model: &mut Model, a: Shape, b: Shape, operation: Operation, use
     // In the operands' order of faces.
     kept.sort_by_key(|k| if k.far { graph.far[k.face].seq } else { graph.faces[k.face].seq });
     let invalid_operands = |model: &Model| [a, b].iter().any(|&s| !crate::validity::check(model, s).is_valid());
-    build::build(model, &graph, &pieces, &arcs_of, &kept, &invalid_operands)
+    let built = build::build(model, &graph, &pieces, &arcs_of, &kept, &invalid_operands);
+    built
+}
+
+thread_local! {
+    /// Whether [`classified`] classifies every region by a point of its own, not groups of
+    /// them joined across edges the other operand does not touch (see [`each_region`]).
+    static EACH_REGION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with every region classified by a point of its own. Regions joined across an edge of
+/// their operand that the other does not touch lie alike, unless the other crosses the edge
+/// without its being split there (met only within a tolerant edge's tolerance, as where a
+/// chain's link grazes a sprocket's tooth): then a group holds regions on both sides, and
+/// most of them put all on one, the shells built of them left open.
+fn each_region<T>(f: impl FnOnce() -> T) -> T {
+    let before = EACH_REGION.with(|e| e.replace(true));
+    let result = f();
+    EACH_REGION.with(|e| e.set(before));
+    result
 }
 
 /// The operands' faces split along where they meet, and each region with where it lies
 /// with respect to the other operand; with where the far faces lie ([`far::states`]).
 #[allow(clippy::type_complexity)]
 fn classified(model: &Model, graph: &mut Graph) -> (Vec<split::Piece>, Vec<Vec<split::ArcOnFace>>, Vec<(usize, split::Region, State)>, Option<Vec<State>>) {
+    let each = EACH_REGION.with(|e| e.get());
     graph.intersect_edges_with_faces();
     graph.intersect_edges_on_faces();
     graph.share_vertices();
     graph.intersect_faces();
     graph.drop_spurious_paves();
+    graph.join_dangling_ends();
     let (mut pieces, of_edge) = graph.pieces();
     // (A face's boundary arcs over whole edges are the same each time: kept in the model
     // with the face, while their departure step stays the same, as when the face is moved.)
@@ -948,7 +977,7 @@ fn classified(model: &Model, graph: &mut Graph) -> (Vec<split::Piece>, Vec<Vec<s
     };
     const SAMPLES: usize = 7;
     let sample = |g: &[usize]| -> Vec<usize> {
-        if g.len() <= SAMPLES { g.to_vec() } else { (0..SAMPLES).map(|k| g[k * g.len() / SAMPLES]).collect() }
+        if g.len() <= SAMPLES || each { g.to_vec() } else { (0..SAMPLES).map(|k| g[k * g.len() / SAMPLES]).collect() }
     };
     let sampled: Vec<usize> = groups.values().flat_map(|g| sample(g)).collect();
     let states = crate::parallel::map(&sampled, |&ri| classify(ri));
@@ -977,9 +1006,10 @@ fn classified(model: &Model, graph: &mut Graph) -> (Vec<split::Piece>, Vec<Vec<s
             }
         }
         let majority = (inside != outside).then(|| if inside > outside { State::Inside } else { State::Outside });
+
         for &ri in g {
             regions[ri].2 = match (known.get(&ri), majority) {
-                (Some(&s), _) if !matches!(s, State::Inside | State::Outside) => s,
+                (Some(&s), _) if !matches!(s, State::Inside | State::Outside) || each => s,
                 (_, Some(m)) => m,
                 (Some(&s), None) => s,
                 (None, None) => State::Outside,
@@ -1076,9 +1106,12 @@ fn clean_components(graph: &Graph, pieces: &[split::Piece], arcs_of: &[Vec<split
         use crate::geometry::ParametricCurve as _;
         let curve = graph.edges[piece.edge].curve.as_ref()?;
         let p = curve.point(0.5 * (piece.first + piece.last));
+        // (Within the face's tolerance, where its edges are tolerant: a spline shaft's tooth
+        // edge along a bore's flank read from a file lies only that close to it, the regions
+        // on its two sides on the two sides of the flank all the same.)
         graph.index().faces_containing(1 - operand, p).into_iter().find(|&g| {
             let face = &graph.faces[g];
-            geom::signed_distance(&face.surface, p).abs() <= geom::on_tol() && face.locate(p, &graph.edges, &graph.vertices) != graph::Location::Outside
+            geom::signed_distance(&face.surface, p).abs() <= geom::on_tol().max(face.drift) && face.locate(p, &graph.edges, &graph.vertices) != graph::Location::Outside
         })
     };
     // Which side of face `g` region `ri` leaves the piece of its arc `ai` (run `forward` or

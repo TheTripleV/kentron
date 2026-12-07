@@ -987,14 +987,19 @@ impl Graph {
                     let edge_id: EdgeId = model[coedge_id].edge;
                     // (An edge without a pcurve on the face: its 3D curve projected onto the
                     // surface.)
-                    let (mut pcurve, first, last) = match model.effective_pcurve(coedge_id) {
+                    // (The edge's placement with respect to the face: other than the
+                    // identity where the wire or the coedge carries a location of its own.)
+                    let relative = face.placement.inverse() * coedge.placement;
+                    let (mut pcurve, first, last) = match model.effective_pcurve_placed(coedge_id, &relative) {
                         Some(found) => found,
                         None => {
+                            // (`coedge.placement` composes the face's: the curve as placed,
+                            // as the surface is.)
                             let edge_shape = Shape { placement: coedge.placement, ..Shape::from(edge_id) };
                             let (curve, a, b) = model.edge_curve(edge_shape).ok_or_else(|| Error::InvalidInput("an edge of a face without a curve or a pcurve".into()))?;
-                            let curve = curve.transformed(&face.placement);
+                            let precision = model.tolerance(Shape::from(edge_id)).max(1e-5);
                             let projected = crate::geometry::project::analytic_pcurve(&curve, &surface)
-                                .or_else(|| crate::geometry::project::pcurve_on_range_within(&curve, &surface, a, b, &[1e-9, 1e-7, 1e-5]).map(Curve2::BSpline))
+                                .or_else(|| crate::geometry::project::pcurve_on_range_within(&curve, &surface, a, b, &[1e-9, 1e-7, 1e-5, 2.0 * precision]).map(Curve2::BSpline))
                                 .ok_or_else(|| Error::InvalidInput("no pcurve for an edge of a face".into()))?;
                             (projected, a, b)
                         }
@@ -1008,7 +1013,7 @@ impl Graph {
                             // (A degenerate edge, as where a loft closes to a point: its vertex's
                             // point on the plane.)
                             None => {
-                                let p = model.point(model.edge_vertices(edge_shape).0).transformed(&face.placement);
+                                let p = model.point(model.edge_vertices(edge_shape).0);
                                 let uv = geom::uv_of(&surface, p);
                                 let at = crate::math::Point2::new(uv[0], uv[1]);
                                 Curve2::BSpline(crate::geometry::curve2::BSplineCurve2::new(vec![at, at], vec![first, last.max(first + 1e-9)], vec![2, 2], 1))

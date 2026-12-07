@@ -394,6 +394,14 @@ impl Model {
     /// The pcurve of a coedge with its range: the stored one or, on a planar face without
     /// one, the projection of the edge's 3D curve.
     pub fn effective_pcurve(&self, coedge: CoEdgeId) -> Option<(Curve2, f64, f64)> {
+        self.effective_pcurve_placed(coedge, &Transform::IDENTITY)
+    }
+
+    /// [`Self::effective_pcurve`] for a coedge whose edge is placed by `relative` with
+    /// respect to its face (a wire's coedge, or the wire, carrying a location of its own, as
+    /// OCCT's shapes may): a pcurve made on a plane from the edge's curve is made from the
+    /// curve so placed. A stored pcurve is the face's own, whatever the edge's placement.
+    pub fn effective_pcurve_placed(&self, coedge: CoEdgeId, relative: &Transform) -> Option<(Curve2, f64, f64)> {
         let record = self.get(coedge)?;
         if let Some(slot) = self.get(record.pcurve) {
             return Some((slot.curve.clone(), slot.first, slot.last));
@@ -402,9 +410,18 @@ impl Model {
         if !matches!(surface.surface, crate::geometry::surface::Surface::Plane(_)) {
             return None;
         }
-        let edge = self.get(self.get(record.edge)?.curve)?;
-        let curve = crate::geometry::project::analytic_pcurve(&edge.curve, &surface.surface)?;
-        Some((curve, edge.first, edge.last))
+        let slot = self.get(self.get(record.edge)?.curve)?;
+        let moved;
+        let edge_curve = if *relative == Transform::IDENTITY {
+            &slot.curve
+        } else {
+            moved = slot.curve.transformed(relative);
+            &moved
+        };
+        // (Or, for a free-form edge off the plane by its tolerance, its projection.)
+        let crate::geometry::surface::Surface::Plane(plane) = &surface.surface else { return None };
+        let curve = crate::geometry::project::analytic_pcurve(edge_curve, &surface.surface).or_else(|| crate::geometry::project::projected_pcurve_on_plane(edge_curve, plane, slot.first, slot.last))?;
+        Some((curve, slot.first, slot.last))
     }
 
     /// A coedge's 2D polyline, if any.

@@ -29,7 +29,7 @@ env = dict(os.environ, PYO3_PYTHON=args.python)
 profile = "debug" if args.debug else "release" if args.quick else "dist"
 subprocess.run(["cargo", "build", "-p", "pykentron", "--profile", "dev" if args.debug else profile], cwd=ROOT, env=env, check=True)
 # (Where cargo put it: CARGO_TARGET_DIR, relative to the workspace, else its target/.)
-built = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / profile / "lib_kentron.so"
+built = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / profile / ("lib_kentron.dylib" if sys.platform == "darwin" else "lib_kentron.so")
 target = HERE / "python" / "pykentron" / "_kentron.abi3.so"
 # Replaced by a rename, so that running interpreters keep the library they loaded.
 staging = target.with_name(target.name + ".new")

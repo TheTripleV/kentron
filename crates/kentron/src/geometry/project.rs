@@ -1047,6 +1047,56 @@ pub(crate) fn polyline_pcurve_on_range_from(curve: &Curve, surface: &Surface, fi
 
 /// The curve in the plane's (u, v) space, with the same parametrization, of a line or
 /// circle lying in (a plane parallel to) `plane`; `None` if it does not.
+/// The orthogonal projection of a free-form curve (B-spline or Bézier, or one trimmed) into
+/// a plane's parameters, wherever its poles lie: the projection is affine, so the image of a
+/// (rational) B-spline is the B-spline of its poles' images with the same weights and knots,
+/// exactly. For an edge of a face on the plane read from a file with loose tolerances, its
+/// poles off the plane by up to its tolerance, where [`analytic_pcurve`] (which asks the
+/// curve to lie in the plane) gives none. `None` for other curves.
+pub fn projected_pcurve_on_plane(curve: &Curve, plane: &Plane, first: f64, last: f64) -> Option<Curve2> {
+    let uv = |p: Point| {
+        let (u, v) = plane.parameters(p);
+        Point2::new(u, v)
+    };
+    match curve {
+        // (A line tilted out of the plane within its tolerance: its shadow, a line run at
+        // less than unit speed, as a straight B-spline over the edge's range.)
+        Curve::Line(line) => {
+            use crate::geometry::ParametricCurve;
+            if !(last > first) {
+                return None;
+            }
+            let (a, b) = (uv(line.point(first)), uv(line.point(last)));
+            if a.distance(b) <= 1e-12 * (last - first) {
+                return None;
+            }
+            Some(Curve2::BSpline(BSplineCurve2::try_new(vec![a, b], vec![first, last], vec![2, 2], 1).ok()?))
+        }
+        Curve::BSpline(b) => {
+            let poles: Vec<Point2> = b.poles().iter().map(|&p| uv(p)).collect();
+            let (knots, multiplicities) = (b.knots().to_vec(), b.multiplicities().to_vec());
+            let curve = if crate::geometry::ParametricCurve::is_periodic(b) {
+                BSplineCurve2::try_new_periodic(poles, knots, multiplicities, b.degree()).ok()?
+            } else {
+                BSplineCurve2::try_new(poles, knots, multiplicities, b.degree()).ok()?
+            };
+            Some(Curve2::BSpline(match b.weights() {
+                Some(w) => curve.with_weights(w.to_vec()),
+                None => curve,
+            }))
+        }
+        Curve::Bezier(b) => {
+            let poles: Vec<Point2> = b.poles().iter().map(|&p| uv(p)).collect();
+            Some(Curve2::Bezier(match b.weights() {
+                Some(w) => crate::geometry::curve2::BezierCurve2::rational(poles, w.to_vec()),
+                None => crate::geometry::curve2::BezierCurve2::new(poles),
+            }))
+        }
+        Curve::Trimmed(t) => projected_pcurve_on_plane(t.basis(), plane, first, last),
+        _ => None,
+    }
+}
+
 fn curve_on_plane_parameters(curve: &Curve, plane: &Plane) -> Option<Curve2> {
     let (x, y) = (Vector::from(plane.frame().x()), Vector::from(plane.frame().y()));
     // A unit vector parallel to the plane maps to a unit 2D direction.

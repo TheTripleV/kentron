@@ -21,6 +21,9 @@ default = ["mimalloc"]
 # The allocator of the `fast` profile (src/profile.rs).
 mimalloc = ["dep:mimalloc"]
 
+[build-dependencies]
+pyo3-build-config = "0.27"
+
 [dependencies]
 kentron = { path = "../kentron", features = ["text"] }
 pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310"] }

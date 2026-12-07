@@ -43,16 +43,29 @@ pub fn run_limited<T: Send + 'static>(limit: f64, f: impl FnOnce() -> T + Send +
 }
 
 /// The processor time clock of a thread (where the platform has one).
-struct ThreadClock(#[cfg(unix)] libc::clockid_t);
+#[cfg(all(unix, not(target_vendor = "apple")))]
+struct ThreadClock(libc::clockid_t);
+/// (On Apple platforms, which have no `pthread_getcpuclockid`: the thread's Mach port, whose
+/// processor time `thread_info` gives.)
+#[cfg(target_vendor = "apple")]
+struct ThreadClock(libc::mach_port_t);
+#[cfg(not(unix))]
+struct ThreadClock;
 
 impl ThreadClock {
     /// The calling thread's clock.
     fn current() -> Option<ThreadClock> {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             let mut id: libc::clockid_t = 0;
             // SAFETY: pthread_self is the calling thread; id is a valid place to write to.
             (unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) } == 0).then_some(ThreadClock(id))
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: pthread_self is the calling thread, alive while it runs.
+            let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+            (port != 0).then_some(ThreadClock(port))
         }
         #[cfg(not(unix))]
         None
@@ -60,11 +73,21 @@ impl ThreadClock {
 
     /// The thread's processor time so far; `None` once it is gone.
     fn seconds(&self) -> Option<f64> {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: the clock id came from pthread_getcpuclockid; t is a valid timespec.
             (unsafe { libc::clock_gettime(self.0, &mut t) } == 0).then(|| t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9)
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: info is a thread_basic_info, count its size in integers, as thread_info
+            // expects for THREAD_BASIC_INFO; a port of a thread that has ended fails the call.
+            let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+            let mut count = libc::THREAD_BASIC_INFO_COUNT;
+            let ok = unsafe { libc::thread_info(self.0, libc::THREAD_BASIC_INFO as _, &mut info as *mut _ as libc::thread_info_t, &mut count) } == 0;
+            let secs = |t: libc::time_value_t| t.seconds as f64 + t.microseconds as f64 * 1e-6;
+            ok.then(|| secs(info.user_time) + secs(info.system_time))
         }
         #[cfg(not(unix))]
         None

@@ -414,6 +414,7 @@ dependencies = [
  "kentron",
  "mimalloc",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

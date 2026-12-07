@@ -753,12 +753,10 @@ fn line_quadric_contact(curve: &Curve, first: f64, last: f64, surface: &Surface)
     } else if rho_star < r {
         let half = ((r * r - rho_star * rho_star) / alpha).sqrt();
         let (t0, t1) = (star - half, star + half);
-        // (Both in one stretch between samples at either end: the sampling misses the dip.)
-        let k = |t: f64| ((t - first) / (last - first) * n as f64).floor() as i64;
-        let (k0, k1) = (k(t0), k(t1));
-        if k0 == k1 && (k0 <= 0 || k0 >= n as i64 - 1) && (within(t0) || within(t1)) {
-            return None;
-        }
+        // (Both in one stretch between samples, at either end: the sampling misses the dip,
+        // positive at both samples, so the closed form's roots are taken, not left to it: a
+        // long edge of a plane crossing a thin cylinder near its own end, as a belt's flank
+        // crossing a pulley's tooth, otherwise does not meet it at all.)
         for t in [t0, t1] {
             if within(t) {
                 if sample_on(t) {
@@ -3986,6 +3984,91 @@ impl Graph {
     /// revolved onto a lofted blade's elliptic end: met all along where they are searched for
     /// crossings, each point found splitting both). The edges are left whole there, a few
     /// pieces each where they end, not hundreds.
+    /// Section ends left hanging on a face whose boundary edges are tolerant: joined to the
+    /// nearest vertex on its boundary within twice the face's tolerance. Such an end is where
+    /// the section meets the boundary as nearly as the edges are known, found from the other
+    /// face (where its own edge meets this face); the boundary edge meeting the other face
+    /// was split a little apart, within the same tolerance. Left apart, the section does not
+    /// cut the face, and its regions on both sides of the other operand are one.
+    pub fn join_dangling_ends(&mut self) {
+        use crate::hashing::{FastMap, FastSet};
+        let mut merge: FastMap<usize, usize> = FastMap::default();
+        for face in &self.faces {
+            if !(face.drift > on_tol()) || face.sections.is_empty() {
+                continue;
+            }
+            let mut on_boundary: FastSet<usize> = FastSet::default();
+            for u in &face.boundary {
+                let e = &self.edges[u.edge];
+                on_boundary.insert(e.start);
+                on_boundary.insert(e.end);
+                on_boundary.extend(e.paves.iter().map(|&(_, v)| v));
+            }
+            let mut degree: FastMap<usize, usize> = FastMap::default();
+            for &ei in face.sections.iter().chain(&face.on_edges) {
+                let e = &self.edges[ei];
+                *degree.entry(e.start).or_default() += 1;
+                *degree.entry(e.end).or_default() += 1;
+                for &(_, v) in &e.paves {
+                    *degree.entry(v).or_default() += 2;
+                }
+            }
+            let ends: FastSet<usize> = face.sections.iter().flat_map(|&ei| [self.edges[ei].start, self.edges[ei].end]).collect();
+            let reach = 2.0 * face.drift;
+            for (&v, &d) in &degree {
+                if d != 1 || !ends.contains(&v) || on_boundary.contains(&v) || merge.contains_key(&v) {
+                    continue;
+                }
+                let p = self.vertices.points[v];
+                let nearest = on_boundary.iter().map(|&w| (self.vertices.points[w].distance(p), w)).filter(|&(d, w)| d <= reach && w != v && !merge.contains_key(&w)).min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, w)) = nearest {
+                    merge.insert(v, w);
+                }
+            }
+        }
+        if merge.is_empty() {
+            return;
+        }
+        let to = |v: usize| {
+            let mut v = v;
+            for _ in 0..8 {
+                match merge.get(&v) {
+                    Some(&w) => v = w,
+                    None => break,
+                }
+            }
+            v
+        };
+        let points = self.vertices.points.clone();
+        for e in &mut self.edges {
+            let (s, t) = (to(e.start), to(e.end));
+            let mut gap: f64 = 0.0;
+            if s != e.start {
+                gap = gap.max(points[s].distance(points[e.start]));
+                e.start = s;
+            }
+            if t != e.end {
+                gap = gap.max(points[t].distance(points[e.end]));
+                e.end = t;
+            }
+            for pave in &mut e.paves {
+                let w = to(pave.1);
+                if w != pave.1 {
+                    gap = gap.max(points[w].distance(points[pave.1]));
+                    pave.1 = w;
+                }
+            }
+            if gap > 0.0 {
+                e.tolerance = e.tolerance.max(gap);
+            }
+        }
+        for face in &mut self.faces {
+            for v in &mut face.vertices_on {
+                *v = to(*v);
+            }
+        }
+    }
+
     pub fn drop_spurious_paves(&mut self) {
         let mut ending: crate::hashing::FastSet<usize> = Default::default();
         for e in &self.edges {
@@ -4718,7 +4801,13 @@ impl Graph {
             _ => (0..=64).map(|i| section.point(lo + period * i as f64 / 64.0)).collect(),
         };
         let straight = matches!(section, Section::Open(Curve::Line(_), ..));
-        let reach = if straight { 0.0 } else { samples.windows(2).map(|w| w[0].distance(w[1])).fold(0.0, f64::max) } + on_tol();
+        // (A vertex where a tolerant edge meets the other face lies off the surfaces, so off
+        // the section, by as far as the edge strays (see below, where such points are taken):
+        // within that of the section's box too, not only the classifying distance, or none of
+        // them reaches the test below. A line running exactly along a cylinder, crossed by
+        // the face's end edges fitted within their tolerance, otherwise loses both ends.)
+        let stray = 10.0 * self.faces[fa].drift.max(self.faces[fb].drift);
+        let reach = if straight { 0.0 } else { samples.windows(2).map(|w| w[0].distance(w[1])).fold(0.0, f64::max) } + on_tol() + stray;
         let (near_lo, near_hi) = samples.iter().fold(
             ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
             |(lo, hi), p| ([lo[0].min(p.x), lo[1].min(p.y), lo[2].min(p.z)], [hi[0].max(p.x), hi[1].max(p.y), hi[2].max(p.z)]),
@@ -4733,7 +4822,7 @@ impl Graph {
             // (The points projections start from, and the end.)
             let mut polyline: Vec<Point> = samples.to_vec();
             polyline.push(section.point(hi));
-            let spacing = polyline.windows(2).map(|w| w[0].distance(w[1])).fold(0.0, f64::max) + on_tol();
+            let spacing = polyline.windows(2).map(|w| w[0].distance(w[1])).fold(0.0, f64::max) + on_tol() + stray;
             candidates.retain(|&v| {
                 let p = self.vertices.points[v];
                 polyline.windows(2).any(|w| segment_gap(w[0], w[1], p).0 <= spacing)
@@ -4782,6 +4871,7 @@ impl Graph {
         // both surfaces may be (an edge strays from its face by its tolerance, which where the
         // surfaces meet at a shallow angle moves the point along them by more).
         let known = exact.len();
+        let tolerant = drift > on_tol();
         let mut found = exact;
         for &v in candidates.iter().filter(|&&v| crossings.contains(&v)) {
             if found.iter().any(|&(_, w, _)| w == v) {
@@ -4815,9 +4905,13 @@ impl Graph {
             let mut passes = if crossing && q.distance(p) <= reach { section.passes(q) } else { Vec::new() };
             // (Or the point itself, where the section was carried on to it: a traced branch
             // ending just short of it ends on it, off the surfaces as far as it is.)
+            // (Within the edges' tolerance of it, where they are tolerant: the vertex is where
+            // the section crosses the edge as nearly as the edge is known, a marched section on
+            // a free-form face passing it by a fraction of that, where the point on both
+            // surfaces found near it may lie as far off the section's samples.)
             if passes.is_empty() && crossing && q.distance(p) <= reach {
                 let (t, d) = section.project(p);
-                if d <= on_tol() {
+                if d <= if tolerant { drift } else { on_tol() } {
                     passes.push((t, false));
                 }
             }
@@ -4852,7 +4946,9 @@ impl Graph {
                 let before = at.iter().copied().filter(|&x| x < t).fold(lo, f64::max);
                 let after = at.iter().copied().filter(|&x| x > t).fold(hi, f64::min);
                 let (a, b) = (0.5 * (before + t), 0.5 * (t + after));
-                let close = self.vertices.points[point.1].distance(section.point(t)) <= 1e3 * on_tol();
+                // (As close as the edges stray, where that is farther: a tolerant edge crossing
+                // a section is known no closer.)
+                let close = self.vertices.points[point.1].distance(section.point(t)) <= (1e3 * on_tol()).max(drift);
                 if close && ((off(a) && inside(b)) || (inside(a) && off(b))) {
                     found.push(point);
                 }
@@ -4904,7 +5000,9 @@ impl Graph {
         (0..=8).all(|i| {
             let p = section.point(t0 + (t1 - t0) * i as f64 / 8.0);
             let sine = geom::normal_at_point(&a.surface, p).cross(geom::normal_at_point(&b.surface, p)).length();
-            let reach = (tolerance / sine.max(1e-12)).min(1e-3 * scale).max(tolerance);
+            // (An edge within its tolerance of both surfaces lies as much as about √2 times
+            // that from where they meet, across it.)
+            let reach = (1.5 * tolerance / sine.max(1e-12)).min(1e-3 * scale).max(1.5 * tolerance);
             let near = |&e: &usize| {
                 let edge = &self.edges[e];
                 let Some(curve) = &edge.curve else { return false };

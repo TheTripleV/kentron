@@ -714,25 +714,21 @@ fn assemble(
     // A lone shell of several faces bounds the result from outside: its volume (slow to
     // integrate on free-form faces) is not needed to tell.
     let lone = shells.len() == 1 && shells[0].len() > 1;
-    // The faces' terms, found for all faces of shells of several at once.
-    let in_many: Vec<usize> = if lone { Vec::new() } else { shells.iter().filter(|m| m.len() > 1).flatten().copied().collect() };
-    let model_now: &Model = model;
-    let terms: HashMap<usize, f64> = in_many.iter().copied().zip(crate::parallel::map(&in_many, |&i| properties::face_volume_term(model_now, faces[i]))).collect();
     for members in shells {
         let shell = model.new_empty(NodeKind::Shell);
         for &i in &members {
             model.add(shell, faces[i])?;
         }
-        // From the faces' terms, which the model keeps for faces met before; the terms
-        // about the origin add up to the volume only for a closed shell, and a lone face
-        // (a sliver of a face, or a closed one such as a whole sphere) is integrated as
-        // before.
+        // From the faces' volume tensors, which the model keeps for faces met before; they
+        // add up to the volume only for a closed shell, and a lone face (a sliver of a face,
+        // or a closed one such as a whole sphere) is integrated as before.
         let volume = if lone {
             1.0
         } else if members.len() == 1 {
             properties::volume(model, shell).mass
         } else {
-            members.iter().map(|&i| terms[&i]).sum()
+            // (Cones from an apex on the shell, not the origin: see `faces_volume`.)
+            properties::faces_volume(model, &members.iter().map(|&i| faces[i]).collect::<Vec<_>>())
         };
         built.push((shell, volume, members));
     }

@@ -748,6 +748,10 @@ impl Copier {
                 // The pcurve in the new parameters, checked against the edge; refitted where
                 // its own parametrization changes differently.
                 let curve = model.edge_curve(new_edge);
+                // (Within the edge's own tolerance too, where that is looser than the face's:
+                // a tolerant edge's pcurve strays from its curve that far as it was, and is
+                // kept, not refitted to another curve as far off it the other way.)
+                let edge_tolerance = model.tolerance(Shape::from(edge)) * shape.placement.scale_factor().abs().max(1.0);
                 let fits = |p: &Curve2| match &curve {
                     None => true,
                     Some((c, _, _)) => (0..=4).all(|i| {
@@ -755,7 +759,7 @@ impl Copier {
                         let q = p.point(t);
                         // A wrong parameter mapping is off by far more than the fit of an
                         // approximate pcurve.
-                        surface.point(q.x, q.y).distance(c.point(t)) <= (10.0 * tolerance).max(1e-6)
+                        surface.point(q.x, q.y).distance(c.point(t)) <= (10.0 * tolerance).max(2.0 * edge_tolerance).max(1e-6)
                     }),
                 };
                 let scaled = scaled_pcurve(&pcurve, uv_scales);

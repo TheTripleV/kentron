@@ -489,11 +489,32 @@ fn face_area_moments(model: &Model, face: Shape) -> Moments {
     Moments { origin: local.origin.map(|o| o.transformed(&t)), measure: local.measure, first: local.first.transformed(&t), second }
 }
 
-/// The volume a closed shell bounds, from its faces' terms (kept in the model).
+/// The volume a closed shell bounds (see [`faces_volume`]).
 pub(crate) fn closed_shell_volume(model: &Model, shell: Shape) -> f64 {
-    // (The faces' terms found on the pool, added in order.)
     let faces: Vec<Shape> = model.explore(shell, NodeKind::Face).collect();
-    crate::parallel::map(&faces, |&f| face_volume_term(model, f)).into_iter().sum()
+    faces_volume(model, &faces)
+}
+
+/// The volume bounded by `faces` (closed shells): the cones from an apex on the first face
+/// to each, from the faces' volume tensors (kept in the model, found on the pool, added in
+/// order). An apex near the faces, not the origin: where pcurves meet only within
+/// tolerances, the faces' integrals are a little off, and that error in the cones' volume
+/// grows with the apex's distance from them (a sliver a metre from the origin otherwise
+/// coming out negative: taken for a void).
+pub(crate) fn faces_volume(model: &Model, faces: &[Shape]) -> f64 {
+    faces_moments(model, faces).measure
+}
+
+/// The moments of the volume `faces` bound (see [`faces_volume`]).
+fn faces_moments(model: &Model, faces: &[Shape]) -> Moments {
+    let tensors = crate::parallel::map(faces, |&f| face_volume_tensors(model, f));
+    let mut moments = Moments::default();
+    for t in &tensors {
+        let Some(r) = t.reference else { continue };
+        let apex = *moments.origin.get_or_insert(r);
+        t.add_cones(apex, &mut moments);
+    }
+    moments
 }
 
 /// A face's term of the volume a closed shell bounds (see [`face_volume_terms`]).
@@ -510,27 +531,11 @@ pub fn solid_volume(model: &Model, shape: Shape) -> Option<(f64, Point)> {
     if faces.is_empty() || on_solids != faces.len() {
         return None;
     }
-    // A solid placed without reflecting or scaling it bounds the volume it bounds unplaced,
-    // its centre moved: found from its unplaced faces' kept terms (a lattice's cells, each a
-    // placed copy of one, at the cost of one). Others from their placed faces' terms.
-    let terms = |faces: &mut dyn Iterator<Item = Shape>| {
-        faces.fold((0.0, Vector::new(0.0, 0.0, 0.0)), |(v, m), f| {
-            let (fv, fm) = face_volume_terms(model, f);
-            (v + fv, m + fm)
-        })
-    };
-    let rigid = |t: &crate::math::Transform| (t.scale_factor() - 1.0).abs() <= 1e-12 && !t.is_negative();
-    let (volume, moment) = model.explore(shape, NodeKind::Solid).fold((0.0, Vector::new(0.0, 0.0, 0.0)), |(v, m), s| {
-        let (sv, sm) = if s.placement != crate::math::Transform::IDENTITY && rigid(&s.placement) {
-            let (sv, sm) = terms(&mut model.explore(Shape { placement: crate::math::Transform::IDENTITY, ..s }, NodeKind::Face));
-            (sv, sm.transformed(&s.placement) + s.placement.translation_part() * sv)
-        } else {
-            terms(&mut model.explore(s, NodeKind::Face))
-        };
-        (v + sv, m + sm)
-    });
-    let center = if volume != 0.0 { Point::ORIGIN + moment * (1.0 / volume) } else { Point::ORIGIN };
-    Some((volume, center))
+    // (From the faces' volume tensors, kept for unplaced faces and moved with a placement:
+    // a lattice's cells, each a placed copy of one, at the cost of one. Cones from an apex on
+    // the shape: see [`faces_volume`].)
+    let p = faces_moments(model, &faces).properties();
+    Some((p.mass, p.center_of_mass))
 }
 
 /// The face occurrences of `shape` (each distinct face once with `skip_shared`).
@@ -557,6 +562,17 @@ fn integrate_face(model: &Model, face: Shape, sample: impl FnMut(Point, Vector, 
 
 /// [`integrate_face`] with every Gauss piece (along the boundary, along u inside, across v on
 /// a ruled face) split into `refine` pieces: the same integral, its error smaller.
+/// A coedge's pcurve fitted from its edge's curve onto `surface` (for a face read without
+/// pcurves, none found in closed form), over the edge's range; `None` where the edge has no
+/// curve or it does not project.
+fn fitted_pcurve(model: &Model, coedge: crate::topology::CoEdgeId, surface: &crate::geometry::surface::Surface) -> Option<(crate::geometry::curve2::Curve2, f64, f64)> {
+    let record = model.get(coedge)?;
+    let (curve, first, last) = model.edge_curve(Shape::from(record.edge))?;
+    let precision = model.tolerance(Shape::from(record.edge)).max(crate::tolerance::LINEAR);
+    let pcurve = crate::io::faces::project(&crate::io::faces::CurveSpan { curve: &curve, first, last }, surface, false, precision).ok()?;
+    Some((pcurve, first, last))
+}
+
 fn integrate_face_refined(model: &Model, face: Shape, refine: usize, mut sample: impl FnMut(Point, Vector, f64)) {
     let id = FaceId::from_index(face.node.index);
     let record = model.get(id).expect("face in model");
@@ -838,15 +854,28 @@ fn integrate_face_refined(model: &Model, face: Shape, refine: usize, mut sample:
         let wire_use = model.get(wire_use_id).expect("wire use");
         let wire = model.get(wire_use.wire).expect("wire in model");
         let loop_orientation = wire_use.orientation.compose(face.orientation);
+        let mut pieces_of_loop: Vec<(Curve2, f64, f64, f64)> = Vec::with_capacity(wire.coedges.len());
         for &coedge_id in &wire.coedges {
             let coedge = model.get(coedge_id).expect("coedge in model");
-            let (pcurve, first, last) = model
-                .effective_pcurve(coedge_id)
-                .unwrap_or_else(|| todo!("properties of a face without pcurves ({coedge_id:?})"));
+            // (A coedge with no pcurve, none stored and none found from its edge: its edge's
+            // curve fitted onto the surface. Never a panic: a face read from a file may come
+            // without them.)
+            let Some((pcurve, first, last)) = model.effective_pcurve(coedge_id).or_else(|| fitted_pcurve(model, coedge_id, &surface)) else {
+                continue;
+            };
             let sign = match coedge.orientation.compose(loop_orientation) {
                 Orientation::Reversed => -1.0,
                 _ => 1.0,
             };
+            pieces_of_loop.push((pcurve, first, last, sign));
+        }
+        // A loop whose pcurves meet only within the edges' tolerances (as a boolean's section
+        // edges, or a healed file's, leave them) is closed here by straight pieces in (u, v)
+        // across its gaps: by Green's theorem a closed loop's integral does not depend on
+        // where the inner integral starts (nor a shell's on the apex of its cones), an open
+        // one's does, by the gap times that distance.
+        bridge_loop_gaps(surface, &mut pieces_of_loop);
+        for (pcurve, first, last, sign) in pieces_of_loop {
             // Stretches that each Gauss rule integrates: between knots of a B-spline (where
             // it is only finitely smooth; with many knots, groups of spans, the joins being
             // smooth enough), short in angle.
@@ -1048,6 +1077,69 @@ fn integrate_face_refined(model: &Model, face: Shape, refine: usize, mut sample:
                     }
                 }
             }
+        }
+    }
+}
+
+/// Closes the gaps of a face's loop in (u, v): `pieces` are its pcurves (curve, first, last,
+/// +1 travelled first to last, -1 back), in any order; each piece's end is joined to the
+/// nearest start of another by a straight piece where they do not meet. Not across a jump of
+/// about a period (a seam, where the two are one point of the surface), nor across a gap as
+/// large as a tenth of the loop (no gap tolerances leave: the loop is left as it is).
+fn bridge_loop_gaps(surface: &Surface, pieces: &mut Vec<(Curve2, f64, f64, f64)>) {
+    use crate::geometry::curve2::Line2;
+    use crate::math::{Direction2, Point2};
+    if pieces.is_empty() {
+        return;
+    }
+    let ends: Vec<(Point2, Point2)> = pieces
+        .iter()
+        .map(|(c, first, last, sign)| {
+            let (a, b) = (c.point(*first), c.point(*last));
+            if *sign > 0.0 { (a, b) } else { (b, a) }
+        })
+        .collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for &(a, b) in &ends {
+        for p in [a, b] {
+            lo = [lo[0].min(p.x), lo[1].min(p.y)];
+            hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        }
+    }
+    let extent = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+    if !extent.is_finite() {
+        return;
+    }
+    let (u_period, v_period) = (surface.u_period(), surface.v_period());
+    let n = ends.len();
+    let mut taken = vec![false; n];
+    let mut bridges: Vec<(Point2, Point2, f64)> = Vec::new();
+    for i in 0..n {
+        let end = ends[i].1;
+        let mut best: Option<(usize, f64)> = None;
+        for (j, &(start, _)) in ends.iter().enumerate() {
+            if taken[j] {
+                continue;
+            }
+            let d = (start.x - end.x).hypot(start.y - end.y);
+            if best.is_none_or(|(_, b)| d < b) {
+                best = Some((j, d));
+            }
+        }
+        let Some((j, d)) = best else { continue };
+        taken[j] = true;
+        let start = ends[j].0;
+        if d <= 1e-13 * (1.0 + extent) || d > 0.1 * extent {
+            continue;
+        }
+        if u_period.is_some_and(|p| (start.x - end.x).abs() > 0.25 * p) || v_period.is_some_and(|p| (start.y - end.y).abs() > 0.25 * p) {
+            continue;
+        }
+        bridges.push((end, start, d));
+    }
+    for (a, b, d) in bridges {
+        if let Some(direction) = Direction2::try_new(b.x - a.x, b.y - a.y) {
+            pieces.push((Curve2::Line(Line2::new(a, direction)), 0.0, d, 1.0));
         }
     }
 }

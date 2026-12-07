@@ -788,6 +788,13 @@ fn distance(a: Handle, b: Handle) -> PyResult<(f64, Xyz, Xyz)> {
     Ok((d.value, (d.on_first.x, d.on_first.y, d.on_first.z), (d.on_second.x, d.on_second.y, d.on_second.z)))
 }
 
+/// [`distance`] where it is at most `limit`; beyond it, some value above `limit`.
+/// (Added for occreview's benchmark: kentron's own `distance_within`.)
+#[pyfunction]
+fn distance_within(a: Handle, b: Handle, limit: f64) -> PyResult<f64> {
+    with_model(|m| kentron::distance::distance_within(m, a.shape, b.shape, limit)).map(|d| d.value)
+}
+
 /// Where a point lies with respect to a shape's solids: "in", "out" or "on".
 #[pyfunction]
 fn classify_point(shape: Handle, point: Xyz) -> PyResult<&'static str> {
@@ -1484,6 +1491,7 @@ fn _kentron(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_step, m)?)?;
     m.add_function(wrap_pyfunction!(write_step_assembly, m)?)?;
     m.add_function(wrap_pyfunction!(distance, m)?)?;
+    m.add_function(wrap_pyfunction!(distance_within, m)?)?;
     m.add_function(wrap_pyfunction!(classify_point, m)?)?;
     m.add_function(wrap_pyfunction!(write_stl, m)?)?;
     m.add_function(wrap_pyfunction!(fillet, m)?)?;
