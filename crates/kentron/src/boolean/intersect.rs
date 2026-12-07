@@ -3928,6 +3928,26 @@ impl Graph {
             .map(|v| (v, self.vertices.points[v].distance(p)))
             .filter(|&(v, d)| d <= reach || (d <= (1e-3 * short).min(1e4 * on_tol()) && touching(self.vertices.points[v])))
             .min_by(|a, b| a.1.total_cmp(&b.1));
+        // (Or, of tolerant edges, a vertex on one of them already, within their tolerance of
+        // the point and of both curves: where an edge crosses another, and the face that one
+        // bounds, the two points found (on the face's surface, and on its edge straying from
+        // it within its tolerance) are one, a hair apart; two would leave a sliver between
+        // them, each edge's piece to the other's point running off it.)
+        let tolerance = a.tolerance.max(b.tolerance);
+        let snapped = snapped.or_else(|| {
+            if tolerance <= on_tol() {
+                return None;
+            }
+            a.paves
+                .iter()
+                .chain(&b.paves)
+                .map(|&(_, v)| (v, self.vertices.points[v].distance(p)))
+                .filter(|&(v, d)| {
+                    let q = self.vertices.points[v];
+                    d <= tolerance && geom::project(&c1, a.first, a.last, q).1 <= tolerance && geom::project(&c2, b.first, b.last, q).1 <= tolerance
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        });
         match snapped {
             Some((v, _)) => {
                 let q = self.vertices.points[v];
@@ -3941,6 +3961,22 @@ impl Graph {
             }
             None => {
                 let v = self.vertices.add(p);
+                // (The second edge's parameter where its curve passes the vertex: a crossing
+                // of tolerant edges nearly tangent to each other (gear teeth read from a
+                // file) is found within their tolerance, its parameters on the two curves
+                // where they come that close, not where they are nearest the point taken; a
+                // pave there would make the edge's piece run on past the vertex and back.
+                // Sought near the parameter found, not along another pass of the curve.)
+                let q = self.vertices.points[v];
+                let b = &self.edges[e2];
+                let s = if c2.point(s).distance(q) > on_tol() {
+                    let window = 0.05 * (b.last - b.first).abs();
+                    let (lo, hi) = ((s - window).max(b.first.min(b.last)), (s + window).min(b.first.max(b.last)));
+                    let (near, d) = geom::project(&c2, lo, hi, q);
+                    if d < c2.point(s).distance(q) { near } else { s }
+                } else {
+                    s
+                };
                 self.add_pave(e1, t, v);
                 self.add_pave(e2, s, v);
                 v
@@ -4051,13 +4087,34 @@ impl Graph {
                 gap = gap.max(points[t].distance(points[e.end]));
                 e.end = t;
             }
-            for pave in &mut e.paves {
-                let w = to(pave.1);
-                if w != pave.1 {
-                    gap = gap.max(points[w].distance(points[pave.1]));
-                    pave.1 = w;
+            // (A pave joined into a vertex the edge has already, as an end or a pave of its
+            // own, is that one: dropped, not left beside it a hair along, a piece from the
+            // vertex to itself between them.)
+            // (One joined into another vertex goes where the edge passes that vertex, near
+            // where it was: left at its own parameter, the edge's piece to it would run on past
+            // the vertex and back.)
+            let own: Vec<usize> = e.paves.iter().map(|&(_, v)| v).filter(|&v| to(v) == v).collect();
+            let mut paves = Vec::with_capacity(e.paves.len());
+            for &(t, v) in &e.paves {
+                let w = to(v);
+                let mut t = t;
+                if w != v {
+                    gap = gap.max(points[w].distance(points[v]));
+                    if w == e.start || w == e.end || own.contains(&w) || paves.iter().any(|&(_, x)| x == w) {
+                        continue;
+                    }
+                    if let Some(curve) = &e.curve {
+                        let window = 0.05 * (e.last - e.first).abs();
+                        let (lo, hi) = ((t - window).max(e.first.min(e.last)), (t + window).min(e.first.max(e.last)));
+                        let (near, d) = geom::project(curve, lo, hi, points[w]);
+                        if d < curve.point(t).distance(points[w]) {
+                            t = near;
+                        }
+                    }
                 }
+                paves.push((t, w));
             }
+            e.paves = paves;
             if gap > 0.0 {
                 e.tolerance = e.tolerance.max(gap);
             }
@@ -4940,12 +4997,21 @@ impl Graph {
                 let m = section.point(t);
                 [fa, fb].iter().all(|&f| self.faces[f].locate(m, &self.edges, &self.vertices) == Location::Inside)
             };
-            let at: Vec<f64> = found.iter().map(|f| f.0).collect();
+            // (Its sides told halfway to the points next to it, these among them: told only
+            // against those found exactly, which may lie far off along the section, a side
+            // reaches past other points where it leaves and enters the faces (a circle round a
+            // gear's teeth), and is taken anywhere along their boundaries. On a closed section,
+            // round past its ends.)
+            let closed = section.closed();
+            let at: Vec<f64> = found.iter().chain(&added).map(|f| f.0).collect();
+            let wrap = |x: f64| if closed && period > 0.0 { lo + (x - lo).rem_euclid(period) } else { x };
             for point in added {
                 let t = point.0;
-                let before = at.iter().copied().filter(|&x| x < t).fold(lo, f64::max);
-                let after = at.iter().copied().filter(|&x| x > t).fold(hi, f64::min);
-                let (a, b) = (0.5 * (before + t), 0.5 * (t + after));
+                let before = at.iter().copied().filter(|&x| x < t).fold(f64::NEG_INFINITY, f64::max);
+                let after = at.iter().copied().filter(|&x| x > t).fold(f64::INFINITY, f64::min);
+                let before = if before.is_finite() { before } else if closed { at.iter().copied().fold(t, f64::max) - period } else { lo };
+                let after = if after.is_finite() { after } else if closed { at.iter().copied().fold(t, f64::min) + period } else { hi };
+                let (a, b) = (wrap(0.5 * (before + t)), wrap(0.5 * (t + after)));
                 // (As close as the edges stray, where that is farther: a tolerant edge crossing
                 // a section is known no closer.)
                 let close = self.vertices.points[point.1].distance(section.point(t)) <= (1e3 * on_tol()).max(drift);

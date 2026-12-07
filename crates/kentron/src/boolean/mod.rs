@@ -1099,20 +1099,22 @@ fn clean_components(graph: &Graph, pieces: &[split::Piece], arcs_of: &[Vec<split
         let e = &graph.edges[p.edge];
         e.operand == Some(operand) && e.curve.is_some() && !on_other.contains(&p.edge) && !arcs_on_other.contains(&p.rep) && by_rep.get(&p.rep).is_some_and(|ops| ops.len() == 1)
     };
-    // The face of the other operand a piece lies on (where its edge does only in part, so
-    // not found as on it): the regions on its two sides may lie on the two sides of that
-    // face.
-    let lies_on = |piece: &split::Piece, operand: usize| -> Option<usize> {
+    // The faces of the other operand a piece lies on (where its edge does only in part, so
+    // not found as on it): the regions on its two sides may lie on the two sides of one of
+    // them (all of them told: along an edge of the other operand, where two of its faces
+    // meet, the regions on its two sides may lie on the same side of one face and on the
+    // two sides of the other).
+    let lies_on = |piece: &split::Piece, operand: usize| -> Vec<usize> {
         use crate::geometry::ParametricCurve as _;
-        let curve = graph.edges[piece.edge].curve.as_ref()?;
+        let Some(curve) = graph.edges[piece.edge].curve.as_ref() else { return Vec::new() };
         let p = curve.point(0.5 * (piece.first + piece.last));
         // (Within the face's tolerance, where its edges are tolerant: a spline shaft's tooth
         // edge along a bore's flank read from a file lies only that close to it, the regions
         // on its two sides on the two sides of the flank all the same.)
-        graph.index().faces_containing(1 - operand, p).into_iter().find(|&g| {
+        graph.index().faces_containing(1 - operand, p).into_iter().filter(|&g| {
             let face = &graph.faces[g];
             geom::signed_distance(&face.surface, p).abs() <= geom::on_tol().max(face.drift) && face.locate(p, &graph.edges, &graph.vertices) != graph::Location::Outside
-        })
+        }).collect()
     };
     // Which side of face `g` region `ri` leaves the piece of its arc `ai` (run `forward` or
     // not) towards: by a point a little into the region (to the left of its loop) from the
@@ -1147,7 +1149,9 @@ fn clean_components(graph: &Graph, pieces: &[split::Piece], arcs_of: &[Vec<split
         parent[i] = r;
         r
     }
-    let mut first_by_rep: HashMap<usize, (usize, i8)> = HashMap::default();
+    // (Each piece's first region, with the sides of the faces its piece lies on it leaves
+    // the piece towards.)
+    let mut first_by_rep: HashMap<usize, (usize, Vec<i8>)> = HashMap::default();
     for (ri, (fi, region, _)) in regions.iter().enumerate() {
         let operand = graph.faces[*fi].operand;
         for &(ai, forward) in region.loops.iter().flatten() {
@@ -1155,10 +1159,10 @@ fn clean_components(graph: &Graph, pieces: &[split::Piece], arcs_of: &[Vec<split
             if !clean(piece, operand) {
                 continue;
             }
-            let here = lies_on(&pieces[piece], operand).map_or(0, |g| side(ri, ai, forward, g));
+            let here: Vec<i8> = lies_on(&pieces[piece], operand).into_iter().map(|g| side(ri, ai, forward, g)).collect();
             match first_by_rep.get(&pieces[piece].rep) {
                 // (Not across a face of the other operand passing between them.)
-                Some(&(_, there)) if here * there < 0 => {}
+                Some((_, there)) if here.iter().zip(there).any(|(a, b)| a * b < 0) => {}
                 Some(&(rj, _)) => {
                     let (a, b) = (find(&mut parent, ri), find(&mut parent, rj));
                     parent[a] = b;
@@ -1201,7 +1205,7 @@ fn clean_components(graph: &Graph, pieces: &[split::Piece], arcs_of: &[Vec<split
                     parent[a] = b;
                 }
                 None => {
-                    first_by_rep.insert(p.rep, (node, 0));
+                    first_by_rep.insert(p.rep, (node, Vec::new()));
                 }
             }
         }

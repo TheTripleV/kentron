@@ -420,8 +420,48 @@ impl Graph {
             }
         }
         self.close_open_ends(fi, &mut arcs, pieces, &mut reps);
+        self.snap_tolerant_ends(fi, &mut arcs, pieces);
         self.split_degenerate_arcs(&mut arcs, pieces);
         arcs
+    }
+
+    /// On a face whose edges stray from its surface (their tolerances, read from a file), the
+    /// ends of arcs found from their 3D curves (sections, the other operand's edges) at a
+    /// vertex of its boundary, taken to the boundary's (u, v) there: such an end was joined
+    /// to the vertex within the tolerance (where the section, traced on the surface, and the
+    /// boundary edge, off it by its tolerance, cross the other operand a little apart), and
+    /// lies off the boundary's node in (u, v) by as much, too far for the face's split to
+    /// take them for one node (the arc then left dangling, the face whole). Of the boundary's
+    /// nodes at that vertex the nearest in (u, v) (on a seam, the one on the arc's side),
+    /// where their points on the surface lie within twice the drift (and the tolerance) of
+    /// each other.
+    fn snap_tolerant_ends(&self, fi: usize, arcs: &mut [ArcOnFace], pieces: &[Piece]) {
+        let face = &self.faces[fi];
+        if face.drift <= on_tol() {
+            return;
+        }
+        let reach = 2.0 * face.drift + on_tol();
+        let targets: Vec<(usize, Uv)> = arcs
+            .iter()
+            .filter(|a| a.along.is_some())
+            .flat_map(|a| {
+                let p = &pieces[a.piece];
+                [(p.start, a.uv[0]), (p.end, *a.uv.last().expect("polyline"))]
+            })
+            .collect();
+        let dist = |p: Uv, q: Uv| (p[0] - q[0]).hypot(p[1] - q[1]);
+        for a in arcs.iter_mut().filter(|a| a.along.is_none() && a.pcurve.is_none()) {
+            let p = &pieces[a.piece];
+            let n = a.uv.len();
+            for (vertex, k) in [(p.start, 0), (p.end, n - 1)] {
+                let at = a.uv[k];
+                let Some(&(_, to)) = targets.iter().filter(|&&(v, _)| v == vertex).min_by(|x, y| dist(x.1, at).total_cmp(&dist(y.1, at))) else { continue };
+                if dist(to, at) <= 1e-9 || geom::surface_point(&face.surface, to).distance(geom::surface_point(&face.surface, at)) > reach {
+                    continue;
+                }
+                a.uv[k] = to;
+            }
+        }
     }
 
     /// Adds to the arcs of face `fi` the pieces of the other operand's edges from an end
