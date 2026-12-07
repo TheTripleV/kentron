@@ -31,7 +31,12 @@ Results at beb1bdb:
 
 ## Open
 
-Corpus pairs that are still wrong: none (1069/1069 right).
+Corpus pairs that are still wrong: none (1069/1069 right by volume).
+
+Results that are not valid (`K.problems` on every corpus common; `validscan.py`): 3 of 1069, against 21 at v0.23. Each has one face whose boundary crosses itself. Their shells are closed, so `run_with_sections` takes them at the first attempt.
+- [ ] 1024_1052
+- [ ] 428_429
+- [ ] 996_1028
 
 Fixed since beb1bdb (see Log): 385_615, 466_654, 552_654, 979_1004, 35_82, 428_589, 1024_1052, 996_1028, 1235_1352, 610_619, 101_132, 924_929, 1019_1046, 208_235, 368_516.
 
@@ -43,7 +48,7 @@ Full benchmark at the second commit:
 
 Other open items:
 - [ ] `sliced` (`intersect.rs`) takes a whole turn of u as 2π. A periodic B-spline face with another period (the spring in 1019_1046 has period 1) is traced as bounded. No case found where this changes a result, so it is left alone.
-- [ ] Corpus time is 36.0 s, against 33.9 s at v0.23 (it was 43.8 s at beb1bdb). Find what the fixes cost; the `each_region` retry is the main suspect.
+- [x] Speed: the corpus now takes 31.3 s, against 33.9 s at v0.23. 12 pairs used to run every retry in `run_with_sections` and give up; they now succeed first time (see Log).
 - [ ] Volumes: 4 Taiyaki parts fall outside the band against OCCT adaptive, all under 6e-5 relative. Low priority.
 
 ## Not bugs
@@ -90,3 +95,19 @@ Other open items:
   - Joining the ends in the split alone was not enough. The section beside the edge then left the node in exactly the edge piece's direction, so their order round the node, and the regions traced, came down to chance.
   - Such an end now moves onto the one node near it where other arcs meet, and its departure is measured from there.
   - Fixed 368_516 (41.434 against OCCT's 41.414: 15 solids and 115 faces, as OCCT has). Corpus: 1069/1069.
+- 2026-12-07: **Open shells found by validity, not volume.** A `KENTRON_ATTEMPTS` trace (not committed) showed 12 corpus pairs running every retry, then returning a first result with open shells. Their volumes were within the band, so the corpus score passed them.
+  - **Section ends eased onto off-section vertices** (`intersect.rs` `Section::edge_curve`). Fixes groups B and C: 404/405_506, 522/523/536/537_587, 610/611_619.
+    - Where a section's end vertex lies off it, inside a tolerant edge's tolerance, the fitted curve was pinned to the vertex at its last sample. It hooked back past the vertex within the offset, so the departure measured there pointed the wrong way: on a cone face in 522_587 it pointed straight down instead of up and left. The face split then found no regions, and the face was missing from the result.
+    - The fit also never settled. Its error near that end stayed about half the offset, so the samples were doubled to the 3072 budget.
+    - A section of exact points (a quadrics' branch) is now eased onto its end vertices over a stretch 50 × the offset long, at most half the piece, by a cubic with zero slope at both ends. The stretch's parameters are found by distance from the end, because the parameter may slow almost to a stop there. The fit's error is measured against the eased curve.
+    - Marched (traced) sections keep the old pinning, because their fit error is measured against the surfaces.
+    - Two first attempts broke kentron tests:
+      - Easing all sections over at least a tenth of the chord, with the span taken from the end speed, failed `draw_pipe` g1, g4 and g5 and the fillet test `straight_and_circular_fillets_meet_where_they_cross`. The span clamped to half the piece, and the marched sections there were pulled off their surfaces.
+      - Finding the span by distance fixed g1 and g5. Leaving marched sections out fixed the rest.
+    - Results: 522_587 gives 20.8658 against OCCT's 20.8676 (it was 21.139 or 20.572 depending on the pair, with open shells); 610_619 gives 605.4373 against 605.4204; 611_619 gives 605.44025 against 605.44028. No other corpus pair changed.
+    - These pairs now take 0.02–0.06 s instead of 0.45–0.59 s. Corpus time went from 36.0 s to 31.3 s.
+  - **Points of edges lying on both faces** (`intersect.rs` `add_lying_points`). Fixes group A: 324_331/335/337/343.
+    - The ends and split points of edges of either face lying on the other are now added to the section's points when within tolerance of it. That tolerance is the edge's own, or the largest among the edges ending at the vertex.
+    - In 324_331 a B edge lying on A's plane, e543 (exact), ends at v410, where a B edge with tolerance 7e-3 begins. v410 lies 4.7e-3 off A's plane. The section along that edge ran past v410 over the edge's piece in the face. The two overlapped with no node at v410, and the face split lost the region beside them.
+    - The points are added after `section_points`' own search. Added inside it, before its early return for faces with very tolerant edges, they had skipped the tolerant crossings that 872_885 needs; that pair came out empty.
+  - Corpus: 1069/1069. Results with problems: 3, against 21 at v0.23. The 12 open-shell results are gone.

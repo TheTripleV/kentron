@@ -2127,6 +2127,50 @@ impl Section {
                 // Interpolated at the section's own parameters, the samples doubled until the
                 // curve follows the section between them (to 1e-9 of its size).
                 let size = 1.0 + a.distance(b) + a.distance(self.point(0.5 * (t0 + t1)));
+                // (Where an end vertex lies off a section of exact points, met within a
+                // tolerant edge's tolerance, the section eased onto it over a stretch fifty
+                // times that offset (at most half the piece), along its own way there: pinned to
+                // the vertex at its last sample, the fit hooked back past it within the offset,
+                // there leaving the vertex the wrong way, and the fit never settling to the
+                // section about it. The stretch's parameters found by the distance from the
+                // end, not the speed there, which may slow to a stop at a branch's end.)
+                let ease = |end: Point, t_end: f64, t_other: f64| -> Option<(Vector, f64)> {
+                    // (A traced section's fit is measured against the surfaces, not its points:
+                    // pinned to its ends as it was.)
+                    if matches!(self, Section::Sampled(..)) {
+                        return None;
+                    }
+                    let off = end - self.point(t_end);
+                    if off.length() <= on_tol() {
+                        return None;
+                    }
+                    let stretch = 50.0 * off.length();
+                    let half = 0.5 * (t_other - t_end);
+                    let from = self.point(t_end);
+                    let reach = |f: f64| self.point(t_end + half * f).distance(from);
+                    let span = if reach(1.0) <= stretch {
+                        half.abs()
+                    } else {
+                        let (mut lo, mut hi) = (0.0, 1.0);
+                        for _ in 0..60 {
+                            let mid = 0.5 * (lo + hi);
+                            if reach(mid) < stretch { lo = mid } else { hi = mid }
+                        }
+                        (half * hi).abs()
+                    };
+                    (span > 0.0).then_some((off, span))
+                };
+                let (ease_a, ease_b) = (ease(a, t0, t1), ease(b, t1, t0));
+                let target = |t: f64| {
+                    let mut p = self.point(t);
+                    for (eased, t_end) in [(ease_a, t0), (ease_b, t1)] {
+                        if let Some((off, span)) = eased {
+                            let s = ((t - t_end).abs() / span).min(1.0);
+                            p = p + off * ((1.0 - s) * (1.0 - s) * (1.0 + 2.0 * s));
+                        }
+                    }
+                    p
+                };
                 let mut n = 48;
                 // (A marched section's samples are spaced as its steps were, unevenly: its
                 // points taken evenly along it instead, by the lengths between the samples.)
@@ -2153,7 +2197,7 @@ impl Section {
                     };
                     let count = params.len() - 1;
                     spent += count + 1;
-                    let mut points: Vec<Point> = params.iter().map(|&t| self.point(t)).collect();
+                    let mut points: Vec<Point> = params.iter().map(|&t| target(t)).collect();
                     points[0] = a;
                     points[count] = b;
                     // Points that coincide (a stretch where the samples bunch up, or a sample
@@ -2272,7 +2316,7 @@ impl Section {
                             settled
                         }
                         _ => {
-                            strays = kept_params.windows(2).map(|w| geom::project_among(&as_curve, c0, c1, Some(&samples), self.point(0.5 * (w[0] + w[1]))).1).collect();
+                            strays = kept_params.windows(2).map(|w| geom::project_among(&as_curve, c0, c1, Some(&samples), target(0.5 * (w[0] + w[1]))).1).collect();
                             strays.iter().copied().fold(0.0, f64::max)
                         }
                     };
@@ -4581,6 +4625,7 @@ impl Graph {
                             None => found.push(m),
                         }
                     }
+                    self.add_lying_points(fa, fb, section, &mut found);
                     found
                 })
                 .collect();
@@ -4822,6 +4867,31 @@ impl Graph {
             }
         }
         (out, ends)
+    }
+
+    /// Adds to the points `found` on `section` the ends and split points of edges of either
+    /// face lying on the other within the tolerance there of it: the edge's, or the largest
+    /// of those of the edges ending at the vertex (its own, as a file gives a vertex the
+    /// tolerance of the edges meeting there). On both faces as nearly as that, so on the
+    /// section, though maybe off either surface, and out of the faces' boxes, by more than
+    /// the classifying distance. Where a section runs on along such an edge, its piece along
+    /// the edge then ends there, not past it over the edge's own piece in the face (the two
+    /// otherwise overlapping, and the face's split losing the region beside them).
+    fn add_lying_points(&self, fa: usize, fb: usize, section: &Section, found: &mut Vec<(f64, usize, bool)>) {
+        let (lying, _) = self.edges_lying_on_both(fa, fb);
+        for &e in &lying {
+            let edge = &self.edges[e];
+            for v in [edge.start, edge.end].into_iter().chain(edge.paves.iter().map(|&(_, v)| v)) {
+                if found.iter().any(|&(_, w, _)| w == v) {
+                    continue;
+                }
+                let (t, d) = section.project(self.vertices.points[v]);
+                let within = d <= edge.tolerance + on_tol() || d <= self.edges.iter().filter(|e| e.start == v || e.end == v).map(|e| e.tolerance).fold(edge.tolerance, f64::max) + on_tol();
+                if within {
+                    found.push((t, v, false));
+                }
+            }
+        }
     }
 
     /// The known vertices `section` passes, with its parameter there and whether it passes
