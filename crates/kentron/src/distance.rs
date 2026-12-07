@@ -1107,7 +1107,17 @@ impl Triangles {
                 out.face.push(k);
             }
             out.exact.push(Lazy::new(if model.surface(local).is_some() { Source::Face(face) } else { Source::Unknown }));
-            out.deviation.push(mesh.deflection());
+            // (Its nodes on the boundary are the edges' points, which lie off the surface by up
+            // to the edges' tolerances: a plane's mesh is then tilted off the plane, by more
+            // than its deflection of nothing, and a point of the face is not within that of
+            // the mesh. On an elementary surface, how far the nodes lie off it counts too.)
+            let off = model.surface(local).map_or(0.0, |surface| {
+                mesh.nodes().iter().fold(0.0f64, |m, &p| {
+                    let d = surface_extrema(surface, p).map_or(0.0, |feet| feet.iter().map(|&q| p.distance(q)).fold(f64::INFINITY, f64::min));
+                    m.max(if d.is_finite() { d } else { 0.0 })
+                })
+            });
+            out.deviation.push(mesh.deflection().max(off));
             out.ranges.push(out.triangles.len() - mesh.triangles().len()..out.triangles.len());
             let mut boundary = Vec::new();
             for edge in model.explore(face, NodeKind::Edge).collect::<Vec<_>>() {
@@ -1375,6 +1385,21 @@ mod tests {
     /// cross at angles of about 1e-4, the meshes crossing over long stretches about each
     /// crossing; the nearest points refined on the exact sides near where the meshes cross
     /// were found apart.
+    /// A plane face of a robot part (corpus pair 248_249, apart) whose edges' points lie off
+    /// the plane by up to 1e-5 (its edges' ends miss each other by up to 6e-4), and a line
+    /// parallel to it, every point of the line's middle as near: 8.97143016270709 (OCCT's
+    /// BRepExtrema), at points inside the face. Its mesh, a plane's, deflects by nothing but
+    /// is tilted off the plane by its nodes, so those points were taken as off the face and
+    /// the nearest pair of the edges' ends given (8.98307).
+    #[test]
+    fn a_plane_face_whose_edges_lie_off_it_by_their_tolerance() {
+        let mut model = Model::new();
+        let mut read = |text: &str| crate::io::brep::read(&mut model, &mut text.as_bytes()).unwrap();
+        let (face, line) = (read(include_str!("distance_tests/face_off_its_edges.brep")), read(include_str!("distance_tests/line_along_the_face.brep")));
+        let d = distance(&mut model, face, line).unwrap();
+        assert!((d.value - 8.971430162707094).abs() < 1e-9, "{d:?}");
+    }
+
     #[test]
     fn prisms_crossing_at_shallow_angles_are_at_no_distance() {
         use crate::geometry::curve::{Curve, Ellipse};
