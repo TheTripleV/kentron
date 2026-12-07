@@ -1411,6 +1411,64 @@ pub(crate) fn close_samples(surface: &Surface) -> (usize, usize) {
     })
 }
 
+/// For a B-spline surface winding round two turns or more along its middle iso-line in u or
+/// in v, its turns close together (see [`turning`]): samples enough that way for two in each
+/// gap between one turn and the next (at most 1024); else 0. Kept for the surface. (Sixteen
+/// samples a turn, as [`windings`] gives, may lie farther apart along a turn than the turns
+/// are from each other, as along a close-wound spring's wire, a point's nearest sample then
+/// on the next turn, and the foot found from it there. And [`close_samples`], measuring the
+/// gap to points a sixth of the line or more along, finds it to turns farther off, where
+/// there are many.) The gap is found from each of some points of the line to those from half
+/// a turn to a turn and a half along it either way (the turns as `turning` counts them, which
+/// may differ from the true ones by as much): the median of those.
+pub(crate) fn turn_samples(surface: &Surface) -> (usize, usize) {
+    use super::parametric::ParametricSurface;
+    let Surface::BSpline(b) = surface else { return (0, 0) };
+    *b.shared().turn_samples.get_or_init(|| {
+        let ((u_turn, u_close), (v_turn, v_close)) = turning(surface);
+        let (u0, u1, v0, v1) = surface.bounds();
+        if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
+            return (0, 0);
+        }
+        let samples = |turn: f64, close: bool, along_u: bool| -> usize {
+            let turns = turn / std::f64::consts::TAU;
+            if !(turns >= 2.0 && close) {
+                return 0;
+            }
+            let m = ((32.0 * turns).ceil() as usize).clamp(128, 8192);
+            let points: Vec<Point> = (0..=m)
+                .map(|k| {
+                    let s = k as f64 / m as f64;
+                    if along_u { surface.point(u0 + (u1 - u0) * s, 0.5 * (v0 + v1)) } else { surface.point(0.5 * (u0 + u1), v0 + (v1 - v0) * s) }
+                })
+                .collect();
+            let length: f64 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+            let per_turn = m as f64 / turns;
+            let (lo, hi) = (((0.5 * per_turn) as usize).max(1), (1.5 * per_turn).ceil() as usize);
+            let mut gaps: Vec<f64> = (0..=m)
+                .step_by((m / 256).max(1))
+                .filter_map(|i| {
+                    let before = i.saturating_sub(hi)..=i.saturating_sub(lo);
+                    let after = (i + lo).min(m + 1)..=(i + hi).min(m);
+                    let near = |r: std::ops::RangeInclusive<usize>| r.filter(|&j| j != i && j <= m).map(|j| points[i].distance(points[j])).fold(f64::INFINITY, f64::min);
+                    let d = if i >= lo { near(before) } else { f64::INFINITY }.min(near(after));
+                    d.is_finite().then_some(d)
+                })
+                .collect();
+            if gaps.is_empty() {
+                return 0;
+            }
+            gaps.sort_by(f64::total_cmp);
+            let gap = gaps[gaps.len() / 2];
+            if !(gap > 0.0 && length > 0.0) {
+                return 0;
+            }
+            ((2.0 * length / gap).ceil() as usize).min(1024)
+        };
+        (samples(u_turn, u_close, true), samples(v_turn, v_close, false))
+    })
+}
+
 /// How far a B-spline surface turns (in radians) along its middle iso-lines in u and in v,
 /// and whether each comes back near itself all along (most of its points within a few of
 /// its chords of a point a sixth of it along or more away: the next turn, not only its ends

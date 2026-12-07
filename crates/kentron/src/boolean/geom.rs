@@ -1027,13 +1027,16 @@ fn grid_steps(surface: &Surface) -> (usize, usize) {
     // A few samples per knot span and degree (a bilinear patch needs few); more on one
     // winding round twice or more, its turns close together
     // ([`crate::geometry::extrema::windings_from`]), or coming back near itself, two in each
-    // gap between its turns ([`crate::geometry::extrema::close_samples`]).
+    // gap between its turns ([`crate::geometry::extrema::close_samples`]), and two in each
+    // gap between one turn and the next where it winds round with its turns close together
+    // ([`crate::geometry::extrema::turn_samples`]: a close-wound spring's wire).
     let by = |spans: usize, degree: usize| (4 * spans * degree.max(1)).clamp(4, 32);
     match surface {
         Surface::BSpline(b) => {
             let (wu, wv) = crate::geometry::extrema::windings_from(surface, 2.0);
             let (cu, cv) = crate::geometry::extrema::close_samples(surface);
-            (by(b.u_knots().len() - 1, b.u_degree()).max(wu).max(cu), by(b.v_knots().len() - 1, b.v_degree()).max(wv).max(cv))
+            let (tu, tv) = crate::geometry::extrema::turn_samples(surface);
+            (by(b.u_knots().len() - 1, b.u_degree()).max(wu).max(cu).max(tu), by(b.v_knots().len() - 1, b.v_degree()).max(wv).max(cv).max(tv))
         }
         Surface::Bezier(b) => (by(1, b.u_degree()), by(1, b.v_degree())),
         _ => (32, 32),

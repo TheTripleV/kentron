@@ -114,6 +114,9 @@ pub(crate) struct SurfaceShared {
     patches: OnceLock<Option<Patches>>,
     pub(crate) turning: OnceLock<((f64, bool), (f64, bool))>,
     pub(crate) close_samples: OnceLock<(usize, usize)>,
+    /// Samples along u and v for two in each gap between one turn and the next, where it
+    /// winds round with its turns close together (see `geometry::extrema::turn_samples`).
+    pub(crate) turn_samples: OnceLock<(usize, usize)>,
     /// The rulings of a strip ruled one way (see `boolean::geom`); `None` for others.
     pub(crate) rulings: OnceLock<Option<Rulings>>,
     /// The segment and screw a strip was swept from, where it was (see [`super::screw_strip`]).

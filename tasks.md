@@ -31,15 +31,13 @@ Results at beb1bdb:
 
 ## Open
 
-Corpus pairs that are still wrong (3 of 1069):
+Corpus pairs that are still wrong (1 of 1069):
 
 | Pair | kentron | referee | OCCT | Symptom |
 |---|---|---|---|---|
 | 368_516 | 50.8 | 41.3 ± 1.3 | 41.4 | too much. The gear's hex bore is a slip fit on the motor's hex shaft (1.88e-3 gap, edge tolerance 2.4e-3). A section runs along the tolerant bore edge 568 within its tolerance and leaves a sliver; the face split then drops it. OCCT treats the edge as lying on the shaft face. `contact_from` requires a tolerant edge to weave across the surface, so it rejects this one. Making tolerant boundary edges count in `along_edge_on_both` did not help (50.9). |
-| 1019_1046 | 6.1 | 10.1 ± 0.4 | 9.5 | too little: extension spring vs P-0230 |
-| 208_235 | 0.078 | 0.132 ± 0.001 | 0.126 | too little (tiny): main breaker vs shroud |
 
-Fixed since beb1bdb (see Log): 385_615, 466_654, 552_654, 979_1004, 35_82, 428_589, 1024_1052, 996_1028, 1235_1352, 610_619, 101_132, 924_929.
+Fixed since beb1bdb (see Log): 385_615, 466_654, 552_654, 979_1004, 35_82, 428_589, 1024_1052, 996_1028, 1235_1352, 610_619, 101_132, 924_929, 1019_1046, 208_235.
 
 Full benchmark at the second commit:
 - Interference: kentron's flag agrees with OCCT on 1461/1463 pairs. Both differences are overlaps OCCT misses, confirmed by sampling.
@@ -48,12 +46,14 @@ Full benchmark at the second commit:
 - Speed: 4.2× OCCT for interference, 3.2× for clearance.
 
 Other open items:
-- [ ] Clearance (1168, 1217): kentron gives 3.175 at the cutoff, OCCT gives none within it. Check which is right.
-- [ ] Corpus time is 36.7 s, against 33.9 s at v0.23 (it was 43.8 s at beb1bdb). Find what the fixes cost; the `each_region` retry is the main suspect.
+- [ ] `sliced` (`intersect.rs`) takes a whole turn of u as 2π. A periodic B-spline face with another period (the spring in 1019_1046 has period 1) is traced as bounded. No case found where this changes a result, so it is left alone.
+- [ ] Corpus time is 36.3 s, against 33.9 s at v0.23 (it was 43.8 s at beb1bdb). Find what the fixes cost; the `each_region` retry is the main suspect.
 - [ ] Volumes: 4 Taiyaki parts fall outside the band against OCCT adaptive, all under 6e-5 relative. Low priority.
 
 ## Not bugs
 
+- Clearance (1168, 1217): kentron reports 3.1749999999999545 and OCCT reports nothing within the cutoff. The nearest faces are parallel planes exactly 3.175 mm (1/8 in) apart, which is the cutoff itself. Unlimited OCCT gives 3.1750000000000114. The two kernels round the same tie to opposite sides of the cutoff.
+- Full-benchmark volume differences such as (25,37) 139.98 vs 158.3 and (214,215), (248,253), (237,243) 759.835 vs 767.352 come from OCCT's default volume integration. The benchmark's OCCT path uses it; the corpus truth uses adaptive integration. Against OCCT adaptive, kentron matches: 139.979 vs 139.978, and 759.8355 vs 759.8355. Where the two booleans really differ, sampling referees them. In 1182_1206, 277_278 and 43_98 OCCT misses an overlap: sampled 0.212 ± 0.004, 63.9 ± 1.4 and 7.99 ± 0.05; kentron 0.201, 62.35 and 8.03. In 522_587, both 21.139 (kentron) and 20.868 (OCCT) lie within the sampled 21.04 ± 0.43.
 - Clearance (1234, 1268): kentron 0, OCCT 0.0075. The gap is smaller than the 0.0078 tolerance of the gear-tooth edge, so both answers are within the model's accuracy.
 - Distance between nested solids is 0 in OCCT too. For the boundary gap, measure between face compounds, as occreview's `dist_below` does.
 
@@ -76,3 +76,13 @@ Other open items:
   - A crossing now reuses a pave of either edge that lies within the edges' tolerance of the point and of both curves. Where a new vertex is made, the second edge's pave goes to the vertex's projection on that edge.
   - Fixed 101_132 (212.0286 against OCCT's 212.0285; it had refused before) and 924_929 (70.7677 against 70.7676). Corpus went from 1064 to 1066.
   - kentron's own test suite: no new failures.
+- 2026-12-07: **Foot grid on close-wound springs** (`geometry/extrema.rs` `turn_samples`, used by `boolean/geom.rs` `grid_steps`).
+  - The extension spring in 1019_1046 is a periodic B-spline whose wire winds 11 turns with the turns 0.6 mm apart. The foot grid took 16 samples a turn, about 2 mm apart along the wire. A point's nearest sample was then often on the next turn, so the foot (and the signed distance) was found on the wrong turn.
+  - Edge/face contacts of the plate's edges with the spring jumped sign there, and 2 of 6 crossings were lost. The section through the spring's seam stopped short, and 1019_1046 came out at 6.1 against 9.5.
+  - Winding surfaces whose turns come close now get enough samples along the turn for two in each gap between one turn and the next (at most 1024).
+  - Fixed 1019_1046 (9.5101 against OCCT's 9.5101). The spring/plate section now matches OCCT: 6.13118 mm.
+- 2026-12-07: **Section ends split at a vertex** (`split.rs` `join_split_ends`).
+  - In 208_235 two sections on the breaker's plane end at one vertex where they meet a shroud edge with tolerance 6.2e-3. Each section ends where it crosses that edge as nearly as the edge is known, so the two ends are 0.03 mm apart. OCCT's section has the same gap.
+  - The face split took the two ends as different nodes and dropped both sections, so the face stayed whole.
+  - Where only two section ends meet a vertex on a face, they are now joined in (u, v). This applies when they are within 10× the drift of the other operand's faces bearing them, and not across a seam.
+  - Fixed 208_235 (0.12675 against OCCT's 0.12623). Corpus went from 1066 to 1068.

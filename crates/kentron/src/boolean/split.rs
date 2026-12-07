@@ -421,6 +421,7 @@ impl Graph {
         }
         self.close_open_ends(fi, &mut arcs, pieces, &mut reps);
         self.snap_tolerant_ends(fi, &mut arcs, pieces);
+        self.join_split_ends(fi, &mut arcs, pieces);
         self.split_degenerate_arcs(&mut arcs, pieces);
         arcs
     }
@@ -461,6 +462,59 @@ impl Graph {
                 }
                 a.uv[k] = to;
             }
+        }
+    }
+
+    /// Joins in (u, v) the two ends of sections at a vertex that only they meet on face
+    /// `fi`, a little apart: where the other operand's edge they end on is tolerant, each
+    /// section ends where it crosses the edge as nearly as the edge is known, off the vertex
+    /// by as far as that strays (a few of its tolerance; the vertex's point is where the edge
+    /// meets this face). The end farther from the vertex goes to the nearer one, where they
+    /// are within that of each other along the surface (not the two sides of a seam).
+    fn join_split_ends(&self, fi: usize, arcs: &mut [ArcOnFace], pieces: &[Piece]) {
+        let face = &self.faces[fi];
+        let mut at: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
+        for (i, a) in arcs.iter().enumerate() {
+            let p = &pieces[a.piece];
+            at.entry(p.start).or_default().push((i, 0));
+            at.entry(p.end).or_default().push((i, a.uv.len() - 1));
+        }
+        let dist = |p: Uv, q: Uv| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let point = |uv: Uv| geom::surface_point(&face.surface, uv);
+        // (How far the sections' other faces' edges stray: those of the other operand bearing
+        // the section edge.)
+        let stray = |edge: usize| {
+            self.faces.iter().filter(|f| f.operand != face.operand && f.sections.contains(&edge)).map(|f| f.drift).fold(0.0, f64::max)
+        };
+        for (vertex, ends) in at {
+            let [(i, ki), (j, kj)] = ends[..] else { continue };
+            if i == j {
+                continue;
+            }
+            let (pi, pj) = (&pieces[arcs[i].piece], &pieces[arcs[j].piece]);
+            if self.edges[pi.edge].operand.is_some() || self.edges[pj.edge].operand.is_some() || arcs[i].along.is_some() || arcs[j].along.is_some() {
+                continue;
+            }
+            let (ui, uj) = (arcs[i].uv[ki], arcs[j].uv[kj]);
+            if dist(ui, uj) <= 1e-9 {
+                continue;
+            }
+            let reach = 10.0 * stray(pi.edge).max(stray(pj.edge));
+            if reach <= on_tol() {
+                continue;
+            }
+            let (qi, qj) = (point(ui), point(uj));
+            let middle = point([0.5 * (ui[0] + uj[0]), 0.5 * (ui[1] + uj[1])]);
+            if qi.distance(qj) > reach || middle.distance(qi) > reach || middle.distance(qj) > reach {
+                continue;
+            }
+            // (The one ending farther from the vertex moves, if it has no pcurve of its own.)
+            let v = self.vertices.points[vertex];
+            let (moved, k, to) = if qi.distance(v) >= qj.distance(v) { (i, ki, uj) } else { (j, kj, ui) };
+            if arcs[moved].pcurve.is_some() {
+                continue;
+            }
+            arcs[moved].uv[k] = to;
         }
     }
 
