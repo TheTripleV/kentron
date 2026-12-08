@@ -4991,7 +4991,10 @@ impl Graph {
         let enough = if section.closed() { 1 } else { 2 };
         let bounded = distinct.len() >= enough;
         // (Nor where they stray by far more, as a fitted tool's: nothing is close to tell by.)
-        if bounded && (drift <= on_tol() || drift > 1e4 * on_tol()) {
+        // (Told by how far their edges are found to stray, not by the tolerances a file states:
+        // an ellipse exactly on its cylinder may carry one of 1.8e-2.)
+        let stray = self.faces[fa].stray.max(self.faces[fb].stray);
+        if bounded && (drift <= on_tol() || stray > 1e4 * on_tol()) {
             return exact;
         }
         // Points where an edge meets a face not found exactly on the section: their point on
@@ -5013,7 +5016,19 @@ impl Graph {
                 drift
             } else {
                 let off = geom::signed_distance(a, p).abs().max(geom::signed_distance(b, p).abs());
-                if off <= on_tol() || off > 10.0 * on_tol() {
+                // (A vertex on both surfaces, though not on the section as found: where it is
+                // only a few classifying distances from it, the section is the one astray, as a
+                // line through two points of a plane meeting a cylinder nearly tangent leaves
+                // the curve between them. A robot's sliver of 0.19 mm³ lost an end so, its
+                // corner 1.2e-6 off the line.)
+                if off <= on_tol() {
+                    let (t, d) = section.project(p);
+                    if d <= 10.0 * on_tol() && !found.iter().any(|&(_, w, _)| w == v) {
+                        found.push((t, v, false));
+                    }
+                    continue;
+                }
+                if off > 10.0 * on_tol() {
                     continue;
                 }
                 1.5 * off
@@ -5084,7 +5099,10 @@ impl Graph {
                 let (a, b) = (wrap(0.5 * (before + t)), wrap(0.5 * (t + after)));
                 // (As close as the edges stray, where that is farther: a tolerant edge crossing
                 // a section is known no closer.)
-                let close = self.vertices.points[point.1].distance(section.point(t)) <= (1e3 * on_tol()).max(drift);
+                // (Twice that where the edges are tolerant: a vertex where an edge of one face
+                // crosses a tolerant edge of the other is off the section by as far as the
+                // tolerant edge strays and by as far as the edges pass apart there.)
+                let close = self.vertices.points[point.1].distance(section.point(t)) <= (1e3 * on_tol()).max(2.0 * drift);
                 if close && ((off(a) && inside(b)) || (inside(a) && off(b))) {
                     found.push(point);
                 }

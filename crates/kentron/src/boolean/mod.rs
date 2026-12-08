@@ -2043,6 +2043,54 @@ mod tests {
         assert_eq!(top, 2);
     }
 
+    /// The common of two parts of a robot (read from its STEP file by OCCT, cut down to a box
+    /// round where they overlap), against OCCT's volume of it.
+    fn robot_common(a: &str, b: &str, occt: f64) {
+        let mut model = Model::new();
+        let mut read = |text: &str| crate::io::brep::read(&mut model, &mut text.as_bytes()).unwrap();
+        let (a, b) = (read(a), read(b));
+        let common = intersection(&mut model, a, b).unwrap();
+        let volume = properties::volume(&model, common).mass;
+        assert!((volume - occt).abs() <= 1e-4 * occt, "{volume} against OCCT's {occt}");
+    }
+
+    /// A plate and a part whose cone's edge strays 1.4933e-3 from the cone with a tolerance
+    /// of 1.4883e-3: where the edge crosses the plate lies off the section of the plate and
+    /// the cone by more than the tolerance allows, and is lost unless the face's drift is
+    /// taken as far as its edges are found to stray (else the plate's face stays whole, and
+    /// the common is empty; next.BREP gives 1567.383).
+    #[test]
+    fn a_plate_crossed_where_an_edge_strays_past_its_tolerance() {
+        robot_common(include_str!("tests/robot_plate_by_cone_edge_off_its_tolerance_a.brep"), include_str!("tests/robot_plate_by_cone_edge_off_its_tolerance_b.brep"), 1567.443836);
+    }
+
+    /// A plate with a slot through which a part passes, a cylinder of the part carrying an
+    /// ellipse exactly on it with a tolerance of 1.8e-2: told by that, the face seemed fitted
+    /// too loosely to look for its edges' crossings near the section, which lost them, and
+    /// the common came out empty (next.BREP gives 2120.651).
+    #[test]
+    fn a_slot_crossed_by_a_face_with_an_inflated_tolerance() {
+        robot_common(include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_a.brep"), include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_b.brep"), 2120.791531);
+    }
+
+    /// A cylinder whose seam a section crosses and whose tolerant edge (1.26e-3) another
+    /// part's face crosses: the crossing is off the section by 1.6e-3, as far as the edge
+    /// strays and as far again as the edges pass apart; within twice the drift it ends the
+    /// section across the seam, else the common is empty (next.BREP gives 13.076167).
+    #[test]
+    fn a_section_ended_by_a_crossing_twice_the_drift_off() {
+        robot_common(include_str!("tests/robot_seam_by_tolerant_edge_crossing_a.brep"), include_str!("tests/robot_seam_by_tolerant_edge_crossing_b.brep"), 13.076045);
+    }
+
+    /// A sliver of 0.19 mm³ between a plane and a cylinder it meets nearly tangent: a corner
+    /// of one part on both surfaces lies 1.2e-6 off the line through two points of their
+    /// section, and ends it all the same (else the common is empty; next.BREP gives
+    /// 0.191098).
+    #[test]
+    fn a_sliver_whose_corner_lies_off_its_section_line() {
+        robot_common(include_str!("tests/robot_sliver_off_plane_cylinder_line_a.brep"), include_str!("tests/robot_sliver_off_plane_cylinder_line_b.brep"), 0.191093);
+    }
+
     /// A cylinder (an extruded circle) cut through by a slab 0.001 thick tilted 20°: the strip
     /// of its side within the slab is narrower than the sag of its boundaries' polylines, its
     /// interior point taken from denser ones; it goes, leaving two valid solids (OCCT's

@@ -278,8 +278,13 @@ pub(super) struct Face {
     pub passengers: Vec<Passenger>,
     /// Its place among the operands' faces (far ones included).
     pub seq: usize,
-    /// How far its edges may stray from its surface (their tolerances, read from a file).
+    /// How far its edges may stray from its surface (their tolerances, read from a file, or
+    /// as far as they are found to stray where that is farther).
     pub drift: f64,
+    /// How far its edges are found to stray from its surface (where they have curves; their
+    /// tolerances where not): at most `drift`, and less where a file states tolerances far wider
+    /// than its edges stray.
+    pub stray: f64,
     /// Points of a grid over the face's traced range and their largest spacing, as section
     /// tracing samples it to find the part near another face (made on first use).
     pub samples: std::sync::OnceLock<(Vec<Vec<Point>>, f64)>,
@@ -962,6 +967,7 @@ impl Graph {
             let outward = if face.orientation == Orientation::Reversed { -1.0 } else { 1.0 };
             let mut boundary = Vec::new();
             let mut drift: f64 = 0.0;
+            let mut stray: f64 = 0.0;
             let mut wires = Vec::new();
             // (Its wires left out, with the face's data their polylines are among.)
             let carried = passengers.get(&face.node).and_then(|list| Some((list, super::far::face_data(model, Shape { orientation: Orientation::Forward, ..face })?)));
@@ -1033,7 +1039,46 @@ impl Graph {
                     let bounds = !matches!(model[coedge_id].orientation, Orientation::Internal | Orientation::External);
                     let along = model[coedge_id].orientation.compose(wire.orientation) == Orientation::Forward;
                     boundary.push(BoundaryUse { edge: index, pcurve, bounds, along });
-                    drift = drift.max(model.tolerance(Shape::from(edge_id)));
+                    // How far the edge strays from this face: as far as its curve and its
+                    // vertices are found off the surface, by a little more; its stated tolerance
+                    // where it has no curve. The face's drift takes the wider of that and the
+                    // stated tolerance; its stray only what is found. (A file's tolerances are
+                    // measured at a few points, or not at all: a robot's part had an edge
+                    // 1.4933e-3 off its cone with a tolerance of 1.4883e-3, the point where it
+                    // crossed a plane of the other operand lying just beyond the reach that
+                    // gave, so a section lost its end and an intersection of 1567 mm³ came out
+                    // empty; another's ellipse, exactly on its cylinder, carried a tolerance of
+                    // 1.8e-2.)
+                    let stated = model.tolerance(Shape::from(edge_id));
+                    let edge_shape = Shape { placement: coedge.placement, ..Shape::from(edge_id) };
+                    let measured = (stated > geom::on_tol()).then(|| model.edge_curve(edge_shape)).flatten().map(|(curve, a, b)| {
+                        // (Densely: between samples a fitted edge may stray further.)
+                        const SAMPLES: usize = 64;
+                        let mut foot = None;
+                        let mut off: f64 = 0.0;
+                        for i in 0..=SAMPLES {
+                            let t = a + (b - a) * i as f64 / SAMPLES as f64;
+                            let (d, f) = geom::signed_distance_from(&surface, curve.point(t), foot);
+                            foot = f;
+                            off = off.max(d.abs());
+                        }
+                        let (v0, v1) = model.edge_vertices(edge_shape);
+                        for v in [v0, v1] {
+                            off = off.max(geom::signed_distance_from(&surface, model.point(v), None).0.abs());
+                        }
+                        DRIFT_MARGIN * off
+                    });
+                    match measured {
+                        Some(off) if off.is_finite() => {
+                            drift = drift.max(stated).max(off);
+                            // (Past the classifying distance all the same: a tolerant face.)
+                            stray = stray.max(off.max(2.0 * geom::on_tol()));
+                        }
+                        _ => {
+                            drift = drift.max(stated);
+                            stray = stray.max(stated);
+                        }
+                    }
                 }
                 wires.push(wire_start..boundary.len());
             }
@@ -1054,6 +1099,7 @@ impl Graph {
             self.add_face(operand, surface, output, outward, boundary, cached.map(|id| (model, id, by)));
             let added = self.faces.last_mut().expect("face");
             added.drift = drift;
+            added.stray = stray.min(drift);
             (added.solid, added.container) = (solid, if solid { None } else { container });
             added.origin = origin;
             let carrying = !carried_out.is_empty();
@@ -1244,6 +1290,7 @@ impl Graph {
             passengers: Vec::new(),
             seq: 0,
             drift: 0.0,
+            stray: 0.0,
             samples: Default::default(),
             inside_index: Default::default(),
             polyline_sag: Default::default(),
@@ -1327,6 +1374,10 @@ pub(super) fn align_wires(wires: &mut [Vec<(Curve2, f64, f64, bool)>], periods: 
         }
     }
 }
+
+/// How much wider than an edge is found to stray from its face's surface it is taken to (as
+/// OCCT's SameParameter widens a tolerance to what it measures).
+const DRIFT_MARGIN: f64 = 1.05;
 
 /// A face's boundary sampled in (u, v) (each pcurve over its range), its parameter ranges
 /// and boxes.
