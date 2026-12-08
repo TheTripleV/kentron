@@ -76,6 +76,13 @@ Other open items:
   - Still open (robustness): `march::trace` gives up when a crossing on a strip's end cannot start a branch, and the grid fallback in `sliced` then misses a section along the strip's length.
 - [ ] Booleans: `join_end_paves` (2026-12-08) joins a split point at an edge's very end into the end vertex, so no piece of zero length is made. Pair 49/107 now gets past "no pcurve for a section edge" but leaves a shell open: the coplanar face where the two parts' engraved plates meet loses one inner loop (an engraving outline), and a seam region at z = 126.07 is left open.
 
+## Next, after the current bug list (noted 2026-12-08)
+
+- [ ] Look at parasolid-kit / parasolid-core first.
+- [ ] A better native format for kentron: read and write its own B-rep format, and read Parasolid (.x_t/.x_b) above all; write it too if feasible.
+- [ ] For editing in a GUI, save more than geometry: names, features, sketches and the like, not only the B-rep.
+- [ ] Integrate kentron into FreeShape (https://github.com/richiewillmott/FreeShape).
+
 ## Speed (measured 2026-12-07; samply on the 100 slowest corpus pairs, single-threaded)
 
 Where the CPU goes (inclusive): `far::face_data`, the data of every face, computed by `far::prepare` for parts of 64+ faces, 28%. Of that, `sample_pcurve_closely_boxed` takes 24%: 2D B-spline p-curves evaluated one point at a time through `points_along`, 65 points plus up to 6 halving rounds. `split_face_exact` 18% (`interior_point_hinted` 15%), `SegmentGrid::new` 11%, `Bvh::build` 10%, `intersect::sections` 10%, volume 4%, reading 3%. Memory moves and allocation are about 8% of self time.
