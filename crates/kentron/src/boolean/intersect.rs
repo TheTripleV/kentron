@@ -1103,7 +1103,7 @@ fn extrusions_along(fa: &Face, fb: &Face) -> Option<Vec<Section>> {
         (o @ Surface::Cylinder(_), Surface::Extrusion(e)) => (e, fb, o),
         _ => return strips_along(fa, fb),
     };
-    along_extrusion(extrusion, extruded.u_range, other, [&fa.bbox, &fb.bbox])
+    along_extrusion(extrusion, extruded.u_range, other, [&fa.bbox, &fb.bbox], parallel_allowance(fa, fb))
 }
 
 /// A B-spline strip straight one way, along one vector everywhere (degree 1 and one span
@@ -1150,20 +1150,38 @@ fn strips_along(fa: &Face, fb: &Face) -> Option<Vec<Section>> {
         (o @ Surface::Cylinder(_), Surface::Extrusion(e)) => (e, fb, o),
         _ => return None,
     };
-    along_extrusion(extrusion, extruded.u_range, other, [&fa.bbox, &fb.bbox])
+    along_extrusion(extrusion, extruded.u_range, other, [&fa.bbox, &fb.bbox], parallel_allowance(fa, fb))
+}
+
+/// How far apart sections may be taken along faces nearly parallel (see [`along_extrusion`]):
+/// a tenth of how far their edges stray, where they are tolerant; none where exact.
+fn parallel_allowance(fa: &Face, fb: &Face) -> f64 {
+    let drift = fa.drift.max(fb.drift);
+    if drift > on_tol() { 0.1 * drift } else { 0.0 }
 }
 
 /// [`extrusions_along`] for `extrusion` over `u_range` against `other` along its direction,
-/// the faces' boxes `boxes`.
-fn along_extrusion(extrusion: &crate::geometry::surface::ExtrusionSurface, u_range: (f64, f64), other: &Surface, boxes: [&(Point, Point); 2]) -> Option<Vec<Section>> {
+/// the faces' boxes `boxes`. (Directions apart by more than the angular tolerance count as
+/// one where over the faces' length that parts them by no more than `allowance`: two gears'
+/// teeth placed a rotation of 1.6e-7 apart, their edges straying 7.5e-3, the lines along
+/// them 3e-6 off over 19 mm. Traced instead, the sections were lost.)
+fn along_extrusion(extrusion: &crate::geometry::surface::ExtrusionSurface, u_range: (f64, f64), other: &Surface, boxes: [&(Point, Point); 2], allowance: f64) -> Option<Vec<Section>> {
     let d = Vector::from(extrusion.direction());
     let other_direction = match other {
         Surface::Extrusion(e) => Vector::from(e.direction()),
         Surface::Cylinder(c) => Vector::from(c.frame().z()),
         _ => return None,
     };
-    if d.cross(other_direction).length() > crate::tolerance::ANGULAR {
-        return None;
+    let sine = d.cross(other_direction).length();
+    if sine > crate::tolerance::ANGULAR {
+        // (The faces' length along the direction: both boxes' corners' spread along it.)
+        let corners = boxes.iter().flat_map(|&&(lo, hi)| {
+            (0..8).map(move |i| Point::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))
+        });
+        let (lo, hi) = corners.map(|p| (p - Point::ORIGIN).dot(d)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| (a.min(t), b.max(t)));
+        if !(allowance > 0.0 && sine * (hi - lo) <= allowance) {
+            return None;
+        }
     }
     if let Surface::Extrusion(o) = other {
         if same_shadow(extrusion.basis(), o.basis(), d) {

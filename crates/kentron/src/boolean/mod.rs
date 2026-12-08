@@ -2110,6 +2110,16 @@ mod tests {
         robot_common(include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_a.brep"), include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_b.brep"), 2120.791531);
     }
 
+    /// Two meshing gears (cropped to where their teeth overlap), their teeth B-spline strips
+    /// straight along their axes, placed a rotation of 1.6e-7 apart, their edges straying up
+    /// to 7.5e-3: taken as parallel (the lines along them 3e-6 off over 19 mm), their sections
+    /// are lines; traced, those along one overlap of teeth were lost and the common was 12.39
+    /// short, 33.85 (OCCT 46.246285; the whole gears 70.248362, next.BREP 70.242198).
+    #[test]
+    fn gear_teeth_placed_a_hair_out_of_parallel() {
+        robot_common(include_str!("tests/robot_gear_teeth_a_rotation_apart_a.brep"), include_str!("tests/robot_gear_teeth_a_rotation_apart_b.brep"), 46.246285);
+    }
+
     /// A hex shaft's 4.2 mm bore, its seam a twelfth of a turn from that of the chamfer cone at
     /// the end of a screw in it: the seam line, 575 mm long and sampled every 18 mm, passes
     /// through the cone and its far nappe 4.2 mm apart within its first step, between two
