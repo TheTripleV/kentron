@@ -2749,6 +2749,33 @@ mod tests {
         assert!(report.is_valid(), "{report:?}");
     }
 
+    /// A strip of a gear's hex bore whose curved edges meet it only at their knots, an eighth
+    /// of their range apart, and stray up to 4.64e-3 off it between them: their tolerances
+    /// cover that (OCCT's reader gives 4.0e-3), not the 7e-7 found at eight steps along them,
+    /// which left a boolean taking them as exact and missing the section along the strip.
+    #[test]
+    fn edges_off_their_strip_between_their_knots() {
+        let mut model = Model::new();
+        let shape = read(&mut model, &mut include_str!("tests/strip_edges_off_between_knots.step").as_bytes()).unwrap();
+        let tolerances: Vec<f64> = model.unique_subshapes(shape, crate::topology::NodeKind::Edge).into_iter().map(|e| model.tolerance(e)).collect();
+        assert_eq!(tolerances.len(), 4);
+        assert_eq!(tolerances.iter().filter(|&&t| t >= 4.64e-3).count(), 2, "{tolerances:?}");
+    }
+
+    /// A tube with four radial holes, two of whose outlines cross the tube's seam (one starting
+    /// on it), read without its seam: the seam given, and those holes joined into the outer
+    /// boundary across it, as OCCT's healing leaves them (9 edges on each wall), so that no
+    /// boundary crosses itself. The volume is next.BREP's from the Parasolid file.
+    #[test]
+    fn radial_holes_across_a_tube_seam() {
+        let mut model = Model::new();
+        let shape = read(&mut model, &mut include_str!("tests/tube_with_holes_across_its_seam.step").as_bytes()).unwrap();
+        let report = crate::validity::check(&model, shape);
+        assert!(report.is_valid(), "{report:?}");
+        let volume = crate::properties::volume(&model, shape).mass;
+        assert!((volume - 265914.327579).abs() < 1e-6 * 265914.33, "volume {volume}");
+    }
+
     /// A 10 mm cube with a 2 mm cubic void whose closed shell already faces into the void,
     /// the file reversing it again as the oriented closed shell its solid lists (as Onshape
     /// writes voids): the void turned to enclose no material (992), not added (1008).

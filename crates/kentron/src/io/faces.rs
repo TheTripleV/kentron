@@ -67,6 +67,12 @@ impl Gaps {
     /// Splits `edge` at `parameter` (by [`Model::split_edge`], in the faces read so far),
     /// noting it for the faces read after.
     fn split(&mut self, model: &mut Model, edge: EdgeId, parameter: f64) -> Result<(EdgeId, EdgeId)> {
+        self.split_with(model, edge, parameter, None)
+    }
+
+    /// [`Self::split`] at `vertex` where given (a vertex of another edge the split point is
+    /// to be shared with), else at a new vertex at the curve's point.
+    fn split_with(&mut self, model: &mut Model, edge: EdgeId, parameter: f64, vertex: Option<VertexId>) -> Result<(EdgeId, EdgeId)> {
         let Some((curve, _, _)) = model.edge_curve(Shape::from(edge)) else {
             // (A degenerate edge at a pole or apex, made for a loop round it (see
             // `add_missing_seam`), its pcurve only: its halves degenerate at the same vertex.)
@@ -80,8 +86,10 @@ impl Gaps {
             self.splits.insert(edge, (h1, h2, parameter));
             return Ok((h1, h2));
         };
-        let point = curve.point(parameter);
-        let vertex = model.add_vertex(point, crate::tolerance::LINEAR);
+        let vertex = match vertex {
+            Some(v) => v,
+            None => model.add_vertex(curve.point(parameter), crate::tolerance::LINEAR),
+        };
         let (h1, h2) = model.split_edge(edge, vertex, parameter)?;
         if let Some(tol) = self.edge.remove(&edge) {
             self.edge.insert(h1, tol);
@@ -117,8 +125,7 @@ impl Gaps {
     fn note(&mut self, model: &Model, edge: EdgeId, pcurve: &Curve2, first: f64, last: f64, surface: &Surface) {
         let Some((curve, _, _)) = model.edge_curve(Shape::from(edge)) else { return };
         let mut deviation: f64 = 0.0;
-        for i in 0..=8 {
-            let t = first + (last - first) * i as f64 / 8.0;
+        for t in deviation_samples(&curve, pcurve, first, last) {
             let uv = pcurve.point(t);
             deviation = deviation.max(surface.point(uv.x, uv.y).distance(curve.point(t)));
         }
@@ -155,6 +162,44 @@ impl Gaps {
     }
 }
 
+
+/// Where to measure how far a pcurve on its surface strays from its edge's curve over
+/// `[first, last]`: 8 steps, and 4 in each span between the knots of either curve. (A file's
+/// curve may meet its surface only at its knots, the pcurve fitted through them: one off its
+/// cylinder by 5e-3 between knots an eighth of its range apart, where the 8 steps alone found
+/// 7e-7.)
+fn deviation_samples(curve: &Curve, pcurve: &Curve2, first: f64, last: f64) -> Vec<f64> {
+    fn knots3(c: &Curve) -> &[f64] {
+        match c {
+            Curve::BSpline(b) => b.knots(),
+            Curve::Trimmed(t) => knots3(t.basis()),
+            _ => &[],
+        }
+    }
+    fn knots2(c: &Curve2) -> &[f64] {
+        match c {
+            Curve2::BSpline(b) => b.knots(),
+            Curve2::Trimmed(t) => knots2(t.basis()),
+            _ => &[],
+        }
+    }
+    let (lo, hi) = (first.min(last), first.max(last));
+    let mut breaks: Vec<f64> = (0..=8).map(|i| lo + (hi - lo) * i as f64 / 8.0).collect();
+    breaks.extend(knots3(curve).iter().chain(knots2(pcurve)).copied().filter(|&k| k > lo && k < hi));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    // (At most a few thousand: a fitted curve of very many spans is sampled more sparsely.)
+    let step = (breaks.len() / 1024).max(1);
+    let breaks: Vec<f64> = breaks.iter().step_by(step).copied().chain(std::iter::once(hi)).collect();
+    let mut out = Vec::with_capacity(4 * breaks.len());
+    for w in breaks.windows(2) {
+        for i in 0..4 {
+            out.push(w[0] + (w[1] - w[0]) * i as f64 / 4.0);
+        }
+    }
+    out.push(hi);
+    out
+}
 
 /// The face from its loops (outer?, coedges with pcurves): seams and poles placed,
 /// outer boundaries counter-clockwise, holes in the outer one's period.
@@ -232,8 +277,13 @@ pub(crate) fn finish_face(model: &mut Model, gaps: &mut Gaps, face: Shape, surfa
             }
         }
     }
+    // (The outer loop: the one the seam was added to, where it was missing.)
+    let outer = match if open.is_some() { joined } else { outer } {
+        Some(i) => Some(join_straddling_holes(model, gaps, &mut loops, i, &surface)?),
+        None => None,
+    };
     // The outer boundary first (the model's outer wire; files may list a hole first).
-    if let Some(i) = if open.is_some() { joined } else { outer } {
+    if let Some(i) = outer {
         let first = loops.remove(i);
         loops.insert(0, first);
     }
@@ -1045,6 +1095,259 @@ pub(crate) fn into_period(coedges: &mut [(EdgeId, bool, Curve2, f64, f64)], targ
     }
 }
 
+
+/// Holes on a surface periodic in u (or v) crossing the seam of a face going round the whole
+/// period (a radial hole through a tube, its outline starting on the tube's seam): no
+/// placement puts them within the face's period, and the face's boundary crosses itself
+/// there. As OCCT's healing leaves them: each hole split where it crosses the seam, the seam
+/// split at those points and its stretch between them left out, the hole's two parts joined
+/// into the outer boundary, one either side of the period. The outer loop's index after.
+fn join_straddling_holes(model: &mut Model, gaps: &mut Gaps, loops: &mut Vec<(bool, Vec<Coedge>)>, outer: usize, surface: &Surface) -> Result<usize> {
+    let mut outer = outer;
+    for axis in 0..2 {
+        let Some(period) = (if axis == 0 { surface.u_period() } else { surface.v_period() }) else { continue };
+        let mut k = 0;
+        while k < loops.len() {
+            if k != outer && join_hole(model, gaps, loops, outer, k, axis, period)? {
+                loops.remove(k);
+                if k < outer {
+                    outer -= 1;
+                }
+            } else {
+                k += 1;
+            }
+        }
+    }
+    Ok(outer)
+}
+
+/// [`join_straddling_holes`] for loop `k` along `axis`: whether it was joined.
+#[allow(clippy::too_many_arguments)]
+fn join_hole(model: &mut Model, gaps: &mut Gaps, loops: &mut [(bool, Vec<Coedge>)], outer: usize, k: usize, axis: usize, period: f64) -> Result<bool> {
+    const N: usize = 64;
+    let across = 1 - axis;
+    let samples = |c: &Coedge| (0..=N).map(|i| c.2.point(c.3 + (c.4 - c.3) * i as f64 / N as f64)).collect::<Vec<Point2>>();
+    let range = |cs: &[Coedge], ax: usize| cs.iter().flat_map(samples).map(|p| component(p, ax)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    let tiny = 1e-7 * period.max(1.0);
+    // The outer loop round the whole period, its seam along both its ends.
+    let (lo, hi) = range(&loops[outer].1, axis);
+    if ((hi - lo) - period).abs() > tiny {
+        return Ok(false);
+    }
+    let (hlo, hhi) = range(&loops[k].1, axis);
+    let line = if hlo < lo - tiny && hhi > lo + tiny {
+        lo
+    } else if hlo < hi - tiny && hhi > hi + tiny {
+        hi
+    } else {
+        return Ok(false);
+    };
+    // (Past the line, away from the face's period.)
+    let outward = if line == lo { -1.0 } else { 1.0 };
+    let along = |c: &Coedge, x: f64| samples(c).iter().all(|p| (component(*p, axis) - x).abs() <= tiny);
+    let seam_at = |x: f64| -> Option<usize> {
+        let found: Vec<usize> = (0..loops[outer].1.len()).filter(|&i| along(&loops[outer].1[i], x)).collect();
+        if let [i] = found[..] { Some(i) } else { None }
+    };
+    let (Some(s_lo), Some(s_hi)) = (seam_at(lo), seam_at(hi)) else { return Ok(false) };
+    if loops[outer].1[s_lo].0 != loops[outer].1[s_hi].0 {
+        return Ok(false);
+    }
+    // Where the hole crosses the line: at a vertex (the start of coedge `j`), or inside
+    // coedge `j` at a parameter.
+    let hole = loops[k].1.clone();
+    let off = |p: Point2| component(p, axis) - line;
+    let mut crossings: Vec<(usize, Option<f64>)> = Vec::new();
+    for (j, c) in hole.iter().enumerate() {
+        let start = if c.1 { c.3 } else { c.4 };
+        if off(c.2.point(start)).abs() <= tiny {
+            crossings.push((j, None));
+        }
+        let ts: Vec<f64> = (0..=N).map(|i| c.3 + (c.4 - c.3) * i as f64 / N as f64).collect();
+        let vals: Vec<f64> = ts.iter().map(|&t| off(c.2.point(t))).collect();
+        let mut inside = Vec::new();
+        for i in 0..N {
+            let (a, b) = (vals[i], vals[i + 1]);
+            if a.abs() <= tiny || b.abs() <= tiny {
+                // (Near the line between the ends: unclear.)
+                if (i > 0 && a.abs() <= tiny) || (i + 1 < N && b.abs() <= tiny) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if a * b < 0.0 {
+                let (mut x, mut y) = (ts[i], ts[i + 1]);
+                for _ in 0..100 {
+                    let m = 0.5 * (x + y);
+                    if m == x || m == y {
+                        break;
+                    }
+                    if (off(c.2.point(m)) < 0.0) == (a < 0.0) {
+                        x = m;
+                    } else {
+                        y = m;
+                    }
+                }
+                inside.push(0.5 * (x + y));
+            }
+        }
+        // (In the coedge's direction.)
+        if !c.1 {
+            inside.reverse();
+        }
+        crossings.extend(inside.into_iter().map(|t| (j, Some(t))));
+    }
+    if crossings.len() != 2 {
+        return Ok(false);
+    }
+    // The hole's two parts between them, and which lies past the line (to be moved a period
+    // over, to the far end of the face's period).
+    let side = |j: usize, t: Option<f64>, first_part: bool| -> f64 {
+        // (The sign of the offset just after (first_part) or before a crossing.)
+        let c = &hole[j];
+        let (a, b) = (c.3, c.4);
+        let at = t.unwrap_or(if c.1 { a } else { b });
+        let step = 1e-3 * (b - a);
+        let toward = if c.1 == first_part { step } else { -step };
+        let probe = (at + toward).clamp(a.min(b), a.max(b));
+        off(c.2.point(probe))
+    };
+    let (j0, t0) = crossings[0];
+    let after_first = side(j0, t0, true);
+    if after_first.abs() <= tiny {
+        return Ok(false);
+    }
+    // The across-axis coordinates of the two crossings, in hole order, and the parts' sides.
+    let point_of = |j: usize, t: Option<f64>| {
+        let c = &hole[j];
+        c.2.point(t.unwrap_or(if c.1 { c.3 } else { c.4 }))
+    };
+    let (pa, pb) = (point_of(crossings[0].0, crossings[0].1), point_of(crossings[1].0, crossings[1].1));
+    let (wa, wb) = (component(pa, across), component(pb, across));
+    // The part from the first crossing to the second lies past the line where it starts out
+    // past it; the other part runs from the second back to the first.
+    let first_outside = after_first * outward > 0.0;
+    // Each part runs along its end of the period the way the seam's use there runs.
+    let seam_way = |i: usize| {
+        let c = &loops[outer].1[i];
+        let (s, e) = coedge_ends(c);
+        component(e, across) - component(s, across)
+    };
+    let (way_line, way_far) = if line == lo { (seam_way(s_lo), seam_way(s_hi)) } else { (seam_way(s_hi), seam_way(s_lo)) };
+    // (The part within the period at the line runs a→b if it is the first part, else b→a.)
+    let inside_way = if first_outside { wa - wb } else { wb - wa };
+    let outside_way = -inside_way;
+    if !(inside_way * way_line > 0.0 && outside_way * way_far > 0.0) {
+        return Ok(false);
+    }
+    // Both crossings strictly within the seam's stretch.
+    let within = |i: usize, w: f64| {
+        let (s, e) = coedge_ends(&loops[outer].1[i]);
+        let (a, b) = (component(s, across).min(component(e, across)), component(s, across).max(component(e, across)));
+        w > a + tiny && w < b - tiny
+    };
+    if !(within(s_lo, wa) && within(s_lo, wb) && within(s_hi, wa) && within(s_hi, wb)) {
+        return Ok(false);
+    }
+    // The hole split at its crossings inside edges; the crossing vertices.
+    let mut parts: Vec<Coedge> = Vec::new();
+    let mut cuts: Vec<usize> = Vec::new();
+    for (j, c) in hole.into_iter().enumerate() {
+        let mut pieces = vec![c];
+        for &(_, t) in crossings.iter().filter(|x| x.0 == j) {
+            match t {
+                None => cuts.push(parts.len()),
+                Some(t) => {
+                    let last = pieces.pop().expect("a piece");
+                    let split = gaps.split_coedge(model, last, t)?;
+                    let n = split.len();
+                    parts.extend(pieces.drain(..));
+                    // (The crossing is where the half holding t ends: the second half's start.)
+                    let at = split
+                        .iter()
+                        .position(|p| {
+                            let start = if p.1 { p.3 } else { p.4 };
+                            (start - t).abs() <= 1e-12 * (p.4 - p.3).abs().max(1e-300)
+                        })
+                        .unwrap_or(n - 1);
+                    cuts.push(parts.len() + at);
+                    pieces = split;
+                }
+            }
+        }
+        parts.extend(pieces);
+    }
+    if cuts.len() != 2 {
+        return Ok(false);
+    }
+    let start_vertex = |model: &Model, c: &Coedge| {
+        let (a, b) = model.edge_vertices(Shape::from(c.0));
+        VertexId::try_from(if c.1 { a.node } else { b.node }).expect("a vertex")
+    };
+    let (va, vb) = (start_vertex(model, &parts[cuts[0] % parts.len()]), start_vertex(model, &parts[cuts[1] % parts.len()]));
+    let n = parts.len();
+    let first: Vec<Coedge> = (cuts[0]..cuts[1]).map(|i| parts[i % n].clone()).collect();
+    let second: Vec<Coedge> = (cuts[1]..cuts[0] + n).map(|i| parts[i % n].clone()).collect();
+    let (mut outside, inside) = if first_outside { (first, second) } else { (second, first) };
+    {
+        use crate::math::Transformable2;
+        let shift = -outward * period;
+        let t = crate::math::Transform2::translation(if axis == 0 { crate::math::Vector2::new(shift, 0.0) } else { crate::math::Vector2::new(0.0, shift) });
+        for c in &mut outside {
+            c.2 = c.2.transformed(&t);
+        }
+    }
+    // The seam split at the crossings' vertices, at its parameters there.
+    let seam = loops[outer].1[s_lo].clone();
+    let param_at = |c: &Coedge, w: f64| {
+        let (mut x, mut y) = (c.3, c.4);
+        let gx = component(c.2.point(x), across) - w;
+        for _ in 0..200 {
+            let m = 0.5 * (x + y);
+            if m == x || m == y {
+                break;
+            }
+            if ((component(c.2.point(m), across) - w) < 0.0) == (gx < 0.0) {
+                x = m;
+            } else {
+                y = m;
+            }
+        }
+        0.5 * (x + y)
+    };
+    let (ta, tb) = (param_at(&seam, wa), param_at(&seam, wb));
+    let (h1, h2) = gaps.split_with(model, seam.0, ta, Some(va))?;
+    let holding = if tb < ta { h1 } else { h2 };
+    gaps.split_with(model, holding, tb, Some(vb))?;
+    // Each use of the seam: its three parts, the middle one (between the crossings) given way
+    // to the hole's part at that end.
+    let (mid_lo, mid_hi) = (ta.min(tb), ta.max(tb));
+    let replace = |gaps: &Gaps, c: Coedge, part: Vec<Coedge>| -> Option<Vec<Coedge>> {
+        let pieces = gaps.expand(vec![c]);
+        let i = pieces.iter().position(|p| (p.3.min(p.4) - mid_lo).abs() <= 1e-9 * (mid_hi - mid_lo).max(1e-300) && (p.3.max(p.4) - mid_hi).abs() <= 1e-9 * (mid_hi - mid_lo).max(1e-300))?;
+        let mut out = pieces;
+        out.splice(i..=i, part);
+        Some(out)
+    };
+    let (line_index, far_index) = if line == lo { (s_lo, s_hi) } else { (s_hi, s_lo) };
+    let (c_line, c_far) = (loops[outer].1[line_index].clone(), loops[outer].1[far_index].clone());
+    let (Some(at_line), Some(at_far)) = (replace(gaps, c_line, inside), replace(gaps, c_far, outside)) else {
+        return Err(invalid("a hole across a seam that could not be joined to the boundary".into()));
+    };
+    let outer_loop = &mut loops[outer].1;
+    let mut rebuilt = Vec::with_capacity(outer_loop.len() + at_line.len() + at_far.len());
+    for (i, c) in outer_loop.drain(..).enumerate() {
+        if i == line_index {
+            rebuilt.extend(at_line.iter().cloned());
+        } else if i == far_index {
+            rebuilt.extend(at_far.iter().cloned());
+        } else {
+            rebuilt.push(c);
+        }
+    }
+    *outer_loop = rebuilt;
+    Ok(true)
+}
 
 type Coedge = (EdgeId, bool, Curve2, f64, f64);
 
