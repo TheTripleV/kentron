@@ -855,6 +855,7 @@ fn classified(model: &Model, graph: &mut Graph) -> (Vec<split::Piece>, Vec<Vec<s
     graph.intersect_faces();
     graph.drop_spurious_paves();
     graph.join_dangling_ends();
+    graph.join_end_paves();
     let (mut pieces, of_edge) = graph.pieces();
     // (A face's boundary arcs over whole edges are the same each time: kept in the model
     // with the face, while their departure step stays the same, as when the face is moved.)
@@ -2107,6 +2108,17 @@ mod tests {
     #[test]
     fn a_slot_crossed_by_a_face_with_an_inflated_tolerance() {
         robot_common(include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_a.brep"), include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_b.brep"), 2120.791531);
+    }
+
+    /// A hex shaft's 4.2 mm bore, its seam a twelfth of a turn from that of the chamfer cone at
+    /// the end of a screw in it: the seam line, 575 mm long and sampled every 18 mm, passes
+    /// through the cone and its far nappe 4.2 mm apart within its first step, between two
+    /// samples off it on the same side. The crossing was missed, the circle where the cone
+    /// meets the bore could not close a region on it, and the common's shell was left open
+    /// (OCCT and next.BREP give 26.391170).
+    #[test]
+    fn a_long_seam_through_a_chamfer_cone_within_its_first_step() {
+        robot_common(include_str!("tests/robot_bore_seam_through_chamfer_a.brep"), include_str!("tests/robot_bore_seam_through_chamfer_b.brep"), 26.391170);
     }
 
     /// A cylinder whose seam a section crosses and whose tolerant edge (1.26e-3) another

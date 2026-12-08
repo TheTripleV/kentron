@@ -370,20 +370,34 @@ fn contact_from(curve: &Curve, first: f64, last: f64, surface: &Surface, toleran
         // derivative along the curve vanishes (see `touching`).
         // (Not beside a sample clear of the surface by more than the way to its neighbours:
         // the distance there stays above the tolerance, of one sign.)
-        if i > 0 && i < n && found[i] && !clear[i] {
-            let (a, b, c) = (values[i - 1], values[i], values[i + 1]);
+        // (At an end sample too, nearer the surface than the one beside it: the curve may dip
+        // through it in the first or last step, as a line along a chamfer cone's axis through
+        // the stretch between its two nappes, 4 mm of a 575 mm seam sampled every 18.)
+        if n > 0 && found[i] && !clear[i] {
+            let (l, r) = (i.saturating_sub(1), (i + 1).min(n));
+            let (a, b, c) = (values[l], values[i], values[r]);
             // (A strict extremum: where g is flat, as along a circle about a cylinder's axis,
             // there is none to find.)
             let flat = 1e-12 * (1.0 + a.abs().max(c.abs()));
             if b.abs() > TOL && b.abs() <= a.abs() && b.abs() <= c.abs() && (a.abs() - b.abs() > flat || c.abs() - b.abs() > flat) && a * b > 0.0 && b * c > 0.0 {
-                let t = touching(ts[i - 1], ts[i + 1]).unwrap_or(ts[i]);
+                let t = touching(ts[l], ts[r]).unwrap_or(ts[i]);
                 let gt = g(t);
-                if gt.abs() <= TOL {
+                // (At an end, only where it dips well through, by far more than the classifying
+                // distance either side: near its end vertex a curve may graze a surface its
+                // neighbours meet nearly tangent (walls crossing at a sine of 0.03, 1e-5 apart),
+                // which is no crossing.)
+                let end = l == i || r == i;
+                let deep = 1e3 * on_tol();
+                let found_here = !end || (b.abs() > deep && gt.abs() > deep && gt * b < 0.0);
+                if found_here && gt.abs() <= TOL {
                     roots.push(t);
-                } else if gt * b < 0.0 {
+                } else if found_here && gt * b < 0.0 {
                     // The curve dips through the surface between samples (a short stretch
                     // across a cylinder's edge): a root on either side of the extremum.
-                    for (lo, hi) in [(ts[i - 1], t), (t, ts[i + 1])] {
+                    for (lo, hi) in [(ts[l], t), (t, ts[r])] {
+                        if !(hi > lo) {
+                            continue;
+                        }
                         let (mut lo, mut hi, glo) = (lo, hi, g(lo));
                         for _ in 0..100 {
                             let mid = 0.5 * (lo + hi);
@@ -4106,6 +4120,54 @@ impl Graph {
                 }
             }
         }
+        self.merge_vertices(&merge);
+    }
+
+    /// Split points of operand edges lying at one of the edge's ends (at its end parameter,
+    /// as a section's end a hair past the end projects), each with a vertex of its own beside
+    /// the end's: joined into the end vertex. Left apart, the edge has a piece from the end
+    /// to itself, of no length, which no face's (u, v) can carry, and the section ending
+    /// there is not joined to the edge's other faces' boundaries.
+    /// (Within the larger of 1e-3 and twice the tolerance of an edge ending there: where a
+    /// tolerant edge's vertex is that far from its neighbours' ends.)
+    pub fn join_end_paves(&mut self) {
+        use crate::hashing::FastMap;
+        let mut reach_at: FastMap<usize, f64> = FastMap::default();
+        for e in &self.edges {
+            for v in [e.start, e.end] {
+                let r = reach_at.entry(v).or_insert(0.0);
+                *r = r.max(e.tolerance);
+            }
+        }
+        let mut merge: FastMap<usize, usize> = FastMap::default();
+        for e in &self.edges {
+            if e.operand.is_none() || e.curve.is_none() {
+                continue;
+            }
+            let span = (e.last - e.first).abs();
+            for &(t, v) in &e.paves {
+                for (at, w) in [(e.first, e.start), (e.last, e.end)] {
+                    if v == w || (t - at).abs() > 1e-9 * span.max(1e-12) || merge.contains_key(&v) {
+                        continue;
+                    }
+                    let reach = (1e3 * on_tol()).max(2.0 * reach_at.get(&w).copied().unwrap_or(0.0));
+                    if self.vertices.points[v].distance(self.vertices.points[w]) > reach {
+                        continue;
+                    }
+                    // (Not where a section runs from one to the other: it would close on itself.)
+                    if self.edges.iter().any(|s| s.operand.is_none() && ((s.start == v && s.end == w) || (s.start == w && s.end == v))) {
+                        continue;
+                    }
+                    merge.insert(v, w);
+                }
+            }
+        }
+        self.merge_vertices(&merge);
+    }
+
+    /// Joins each vertex `v` of `merge` into `merge[v]` (following chains), on edges, their
+    /// split points and faces' lists of vertices on them.
+    fn merge_vertices(&mut self, merge: &crate::hashing::FastMap<usize, usize>) {
         if merge.is_empty() {
             return;
         }
