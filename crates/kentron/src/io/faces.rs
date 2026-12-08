@@ -694,14 +694,23 @@ pub(crate) fn align_periods(coedges: &mut [(EdgeId, bool, Curve2, f64, f64)], su
         let (a, b) = (c.2.point(c.3), c.2.point(c.4));
         if c.1 { (a, b) } else { (b, a) }
     };
-    let steps = |p: Option<f64>| -> Vec<f64> { p.map_or(vec![0.0], |p| (-3..=3).map(|k| k as f64 * p).collect()) };
+    // (Around the whole periods between `from` and `to`: a thread's helix, wound many times
+    // round a cylinder, its edges' pcurves given each in the first period, runs on as many
+    // periods from the first edge.)
+    let steps = |p: Option<f64>, from: f64, to: f64| -> Vec<f64> {
+        p.map_or(vec![0.0], |p| {
+            let k = ((to - from) / p).round();
+            let k = if k.is_finite() { k } else { 0.0 };
+            (-3..=3).map(|j| (k + j as f64) * p).collect()
+        })
+    };
     // (Coedge i moved by whole periods to start where the one before it ends.)
     let follow = |coedges: &mut [(EdgeId, bool, Curve2, f64, f64)], i: usize| {
         let (_, previous_end) = ends(&coedges[i - 1]);
         let (start, _) = ends(&coedges[i]);
         let mut best = (0.0, 0.0, start.distance(previous_end));
-        for du in steps(pu) {
-            for dv in steps(pv) {
+        for du in steps(pu, start.x, previous_end.x) {
+            for dv in steps(pv, start.y, previous_end.y) {
                 let d = Point2::new(start.x + du, start.y + dv).distance(previous_end);
                 if d < best.2 - 1e-12 {
                     best = (du, dv, d);
@@ -1131,25 +1140,33 @@ fn add_missing_seam(model: &mut Model, gaps: &mut Gaps, loops: &mut Vec<(bool, V
     // running the period back; the two then joined as a band's are. On a sphere the pole the
     // loop's way round faces (north for a loop running u up); a cone's one apex only if it
     // lies on that side of the loop.
-    if let ([i], 0) = (&open[..], axis) {
-        let sign = component(loop_shift(&loops[*i].1), 0).signum();
-        let start = coedge_ends(&loops[*i].1[0]).0;
-        let singular = match surface {
-            Surface::Sphere(sphere) => {
+    // (So too on another surface closing to a point along its bound on that side, as a
+    // B-spline dome round its tip, open along v: as OCCT's `ShapeFix_Face` gives it a
+    // degenerate edge there.)
+    if let [i] = open[..] {
+        let sign = component(loop_shift(&loops[i].1), axis).signum();
+        let start = coedge_ends(&loops[i].1[0]).0;
+        let singular = match (surface, axis) {
+            (Surface::Sphere(sphere), 0) => {
                 let v = sign * std::f64::consts::FRAC_PI_2;
                 Some((v, sphere.point(start.x, v)))
             }
-            Surface::Cone(cone) => {
+            (Surface::Cone(cone), 0) => {
                 let v = -cone.radius() / cone.semi_angle().sin();
                 (sign * (v - start.y) > 0.0).then(|| (v, surface.point(start.x, v)))
             }
-            _ => None,
+            (Surface::Sphere(_) | Surface::Cone(_), _) => None,
+            _ => {
+                let reach = loops[i].1.iter().map(|c| model.tolerance(Shape::from(c.0))).fold(crate::tolerance::LINEAR, f64::max);
+                pinched_side(surface, axis, sign, component(start, axis), period, reach)
+            }
         };
-        if let Some((v, point)) = singular {
-            let after = start.x + sign * period;
+        if let Some((at, point)) = singular {
+            let along = component(start, axis) + sign * period;
+            let uv = |t: f64| if axis == 0 { Point2::new(t, at) } else { Point2::new(at, t) };
             let vertex = model.add_vertex(point, crate::tolerance::LINEAR);
             let edge = model.add_edge(vertex, vertex, crate::tolerance::LINEAR)?;
-            let pcurve = Curve2::BSpline(BSplineCurve2::new(vec![Point2::new(after, v), Point2::new(after - sign * period, v)], vec![0.0, 1.0], vec![2, 2], 1));
+            let pcurve = Curve2::BSpline(BSplineCurve2::new(vec![uv(along), uv(along - sign * period)], vec![0.0, 1.0], vec![2, 2], 1));
             loops.push((false, vec![(edge, true, pcurve, 0.0, 1.0)]));
             open.push(loops.len() - 1);
         }
@@ -1237,6 +1254,59 @@ fn add_missing_seam(model: &mut Model, gaps: &mut Gaps, loops: &mut Vec<(bool, V
     loops[i] = (outer, joined);
     loops.remove(j);
     Ok(Some(i))
+}
+
+/// Where a loop running round the period along `axis` (its way `sign`, from `from`) has
+/// on its left (the face's side) a bound of the other parameter along which the surface
+/// closes to a point (within `reach`): that bound and the point.
+fn pinched_side(surface: &Surface, axis: usize, sign: f64, from: f64, period: f64, reach: f64) -> Option<(f64, Point)> {
+    let (u0, u1, v0, v1) = surface.bounds();
+    // (Left of running up u is up v; of running up v, down u.)
+    let at = match (axis, sign > 0.0) {
+        (0, true) => v1,
+        (0, false) => v0,
+        (_, true) => u0,
+        (_, false) => u1,
+    };
+    if !at.is_finite() {
+        return None;
+    }
+    let point = |t: f64| if axis == 0 { surface.point(t, at) } else { surface.point(at, t) };
+    let first = point(from);
+    let pinched = (1..=16).all(|k| point(from + period * k as f64 / 16.0).distance(first) <= reach);
+    pinched.then_some((at, first))
+}
+
+/// A loop's slits dropped: an edge it runs along into the face and straight back out, its
+/// two uses one after the other, meeting where the surface is regular (as where a fin meets
+/// a band along a line of it). They bound nothing, and OCCT's healing leaves them out. (Not
+/// a seam's two uses meeting at a pole, a sphere's or a cone's apex, between which a file
+/// may leave out the edge collapsed there.)
+pub(crate) fn drop_slits(coedges: &mut Vec<(EdgeId, bool, Curve2, f64, f64)>, surface: &Surface) {
+    let regular = |uv: Point2| {
+        let p = surface.point(uv.x, uv.y);
+        let h = 1e-6;
+        let size = 1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let du = surface.point(uv.x + h, uv.y).distance(p);
+        let dv = surface.point(uv.x, uv.y + h).distance(p);
+        du > 1e-9 * h * size && dv > 1e-9 * h * size
+    };
+    loop {
+        let n = coedges.len();
+        if n < 3 {
+            return;
+        }
+        let found = (0..n).find(|&k| {
+            let (a, b) = (&coedges[k], &coedges[(k + 1) % n]);
+            let tip = if a.1 { a.2.point(a.4) } else { a.2.point(a.3) };
+            a.0 == b.0 && a.1 != b.1 && regular(tip)
+        });
+        let Some(k) = found else { return };
+        let next = (k + 1) % n;
+        let (first, second) = if next > k { (next, k) } else { (k, next) };
+        coedges.remove(first);
+        coedges.remove(second);
+    }
 }
 
 /// The signed area a loop encloses in the surface's parameters (positive counter-clockwise).

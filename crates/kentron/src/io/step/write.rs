@@ -484,9 +484,17 @@ impl<'a> Writer<'a> {
         let mut in_solids: Vec<(NodeId, [u64; 12])> = Vec::new();
         for solid in model.explore(shape, NodeKind::Solid).collect::<Vec<_>>() {
             let mut shells = Vec::new();
-            for shell in model.children(solid).collect::<Vec<_>>() {
+            for (k, shell) in model.children(solid).collect::<Vec<_>>().into_iter().enumerate() {
                 in_solids.push((shell.node, key(&shell.placement)));
-                shells.push(self.shell(shell, true)?);
+                // (A void as ISO 10303-42 has it, and OCCT reads it: an oriented closed shell,
+                // reversed, of the closed shell facing out of the void, the solid's own one
+                // turned round.)
+                if k == 0 {
+                    shells.push(self.shell(shell, true)?);
+                } else {
+                    let closed = self.shell(shell.reversed(), true)?;
+                    shells.push(self.add(format!("ORIENTED_CLOSED_SHELL('',*,#{closed},.F.)")));
+                }
             }
             let Some((&outer, voids)) = shells.split_first() else { continue };
             let item = if voids.is_empty() {

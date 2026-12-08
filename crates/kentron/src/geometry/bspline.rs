@@ -2211,6 +2211,110 @@ impl BSplineSurface {
         }
     }
 
+    /// Makes the surface periodic in u as OCCT's `Geom_BSplineSurface::SetUPeriodic` does:
+    /// the knots from the first to the last of the range (where the multiplicities summed
+    /// from either end pass the degree), the end multiplicities the smaller of the degree and
+    /// the larger of the two, and the first rows of poles (and weights) that many knots
+    /// carry, the rest dropped. (The surface over its range stays the same where its last
+    /// row of poles repeats the first.)
+    #[doc(alias = "SetUPeriodic")]
+    pub fn set_u_periodic_as_occt(&mut self) -> Result<()> {
+        if self.u.periodic {
+            return Ok(());
+        }
+        let (p, mults) = (self.u.degree, &self.u.multiplicities);
+        let mut first = 0;
+        let mut sigma = mults[0];
+        while sigma <= p && first + 1 < mults.len() {
+            first += 1;
+            sigma += mults[first];
+        }
+        let mut last = mults.len() - 1;
+        let mut sigma = mults[last];
+        while sigma <= p && last > 0 {
+            last -= 1;
+            sigma += mults[last];
+        }
+        if last <= first {
+            return Err(Error::InvalidInput("a B-spline surface with no span to make periodic".into()));
+        }
+        let knots = self.u.knots[first..=last].to_vec();
+        let mut multiplicities = mults[first..=last].to_vec();
+        let end = p.min(multiplicities[0].max(multiplicities[multiplicities.len() - 1]));
+        let n = multiplicities.len();
+        multiplicities[0] = end;
+        multiplicities[n - 1] = end;
+        let rows: usize = multiplicities[..n - 1].iter().sum();
+        if rows > self.poles.len() || rows < 2 {
+            return Err(Error::InvalidInput("a B-spline surface with too few poles to make periodic".into()));
+        }
+        let poles = self.poles[..rows].to_vec();
+        let weights = self.weights.as_ref().map(|w| w[..rows].to_vec());
+        let mut made = BSplineSurface::try_new(poles, KnotVector::periodic(knots, multiplicities, p), self.v.clone())?;
+        if let Some(w) = weights {
+            made = made.with_weights(w);
+        }
+        *self = made;
+        Ok(())
+    }
+
+    /// The surface made periodic along u and v where it is closed that way (`closed_u`,
+    /// `closed_v`, as the caller found), as OCCT's `ShapeCustom_Surface::ConvertToPeriodic`
+    /// makes it: along a direction not periodic yet with more than 3 rows of poles; one
+    /// clamped at both ends (multiplicity degree + 1) first given a knot past each end, its
+    /// end knots' multiplicities lowered to the degree, so that it keeps all its spans; not
+    /// where only one end is clamped, or the last has a multiplicity above degree + 1.
+    /// `None` where neither direction is made periodic.
+    #[doc(alias = "ConvertToPeriodic")]
+    pub fn converted_to_periodic(&self, closed_u: bool, closed_v: bool) -> Option<BSplineSurface> {
+        fn along_u(s: &mut BSplineSurface) -> bool {
+            if s.u.periodic || s.poles.len() <= 3 {
+                return false;
+            }
+            let (p, last) = (s.u.degree, s.u.multiplicities.len() - 1);
+            let (m0, m1) = (s.u.multiplicities[0], s.u.multiplicities[last]);
+            if m0 == p + 1 && m1 == p + 1 {
+                let k = &s.u.knots;
+                if k.len() < 2 {
+                    return false;
+                }
+                let n = k.len();
+                let a = 0.5 * (k[1] - k[0] + k[n - 1] - k[n - 2]);
+                let mut knots = Vec::with_capacity(n + 2);
+                knots.push(k[0] - a);
+                knots.extend_from_slice(k);
+                knots.push(k[n - 1] + a);
+                let mut multiplicities = Vec::with_capacity(n + 2);
+                multiplicities.push(1);
+                multiplicities.extend_from_slice(&s.u.multiplicities);
+                multiplicities.push(1);
+                multiplicities[1] = p;
+                multiplicities[n] = p;
+                s.u = KnotVector::new(knots, multiplicities, p);
+            } else if m0 > p || m1 > p + 1 {
+                return false;
+            }
+            s.set_u_periodic_as_occt().is_ok()
+        }
+        let mut made = self.clone();
+        let mut converted = false;
+        if closed_u {
+            let mut copy = made.clone();
+            if along_u(&mut copy) {
+                made = copy;
+                converted = true;
+            }
+        }
+        if closed_v {
+            let mut copy = made.swapped();
+            if along_u(&mut copy) {
+                made = copy.swapped();
+                converted = true;
+            }
+        }
+        converted.then_some(made)
+    }
+
     /// Moves poles so that the surface passes through `target` at `(u, v)`: the poles of
     /// the patch containing `(u, v)` with row index in `u_poles` and column index in
     /// `v_poles` (inclusive) move along `target − point(u, v)`, each by its tensor-product

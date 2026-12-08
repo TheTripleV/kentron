@@ -27,7 +27,7 @@ use crate::geometry::ParametricCurve;
 use crate::math::{Axis, Direction, Direction2, Frame, Frame2, Point, Point2, Transform, Vector, Vector2};
 use crate::topology::{EdgeId, Model, NodeKind, Shape, VertexId};
 
-use super::faces::{align_periods, finish_face, fits, follows, project, split_at_poles, CurveSpan, Gaps};
+use super::faces::{align_periods, drop_slits, finish_face, fits, follows, project, split_at_poles, CurveSpan, Gaps};
 
 pub mod binstep;
 pub use parse::{parse, Exchange, Instance, Value};
@@ -154,6 +154,25 @@ impl LengthUnit {
             LengthUnit::Nanometre => Some(".NANO."),
             _ => None,
         }
+    }
+}
+
+/// A face's B-spline surface closed along u or v (within `Precision::Confusion`, as
+/// `ShapeAnalysis_Surface` finds it) made periodic that way, as OCCT's reader makes it
+/// (`StepToTopoDS_TranslateFace`, "surface forced to be periodic"): a band of a closed
+/// surface bounded by two loops round it, the file leaving out the seam, then gets the
+/// seam OCCT's `ShapeFix_Face::FixMissingSeam` gives it, on the periodic surface only.
+/// Other surfaces as they are.
+fn periodic_if_closed(surface: Surface) -> Surface {
+    let Surface::BSpline(b) = &surface else { return surface };
+    let mut analysis = crate::geometry::surface_analysis::SurfaceInverse::new(&surface);
+    let (u, v) = (analysis.closed_in_u(-1.0), analysis.closed_in_v(-1.0));
+    if !(u || v) {
+        return surface;
+    }
+    match b.converted_to_periodic(u, v) {
+        Some(periodic) => Surface::BSpline(periodic),
+        None => surface,
     }
 }
 
@@ -825,7 +844,7 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| invalid(format!("#{id}: faces of type {} are not read yet", inst.name())))?
             .to_vec();
         let surface_id = Self::reference(&p[2])?;
-        let surface = self.surface(surface_id)?;
+        let surface = periodic_if_closed(self.surface(surface_id)?);
         let same_sense = p[3].as_bool().unwrap_or(true);
         // (A face bounded by one vertex loop only, on a sphere, B-spline or revolution
         // surface: the whole surface within its natural bounds, as OCCT's
@@ -877,6 +896,7 @@ impl<'a> Reader<'a> {
                     c.1 = !c.1;
                 }
             }
+            drop_slits(&mut coedges, &surface);
             let mut coedges = split_at_poles(self.model, &mut self.gaps, coedges, &surface, self.precision)?;
             align_periods(&mut coedges, &surface);
             loops.push((outer, coedges));
@@ -889,7 +909,7 @@ impl<'a> Reader<'a> {
     fn curve_bounded_face(&mut self, id: usize) -> Result<Shape> {
         let p = self.get(id)?.record("CURVE_BOUNDED_SURFACE").ok_or_else(|| invalid(format!("#{id} is not a curve-bounded surface")))?.to_vec();
         let surface_id = Self::reference(&p[1])?;
-        let surface = self.surface(surface_id)?;
+        let surface = periodic_if_closed(self.surface(surface_id)?);
         let boundaries = self.list(&p[2])?.to_vec();
         if boundaries.is_empty() {
             return crate::make::face_on_surface(self.model, surface);
@@ -916,6 +936,7 @@ impl<'a> Reader<'a> {
                 let pcurve = self.coedge_pcurve(&made, surface_id, &surface, 0).map_err(|e| invalid(format!("curve-bounded surface #{id}: {e}")))?;
                 coedges.push((made.id, along, pcurve, made.first, made.last));
             }
+            drop_slits(&mut coedges, &surface);
             let mut coedges = split_at_poles(self.model, &mut self.gaps, coedges, &surface, self.precision)?;
             align_periods(&mut coedges, &surface);
             loops.push((outer, coedges));
@@ -1268,15 +1289,25 @@ impl<'a> Reader<'a> {
             let p = p.to_vec();
             let solid = self.model.new_empty(NodeKind::Solid);
             let outer = self.shell(Self::reference(&p[1])?)?;
-            self.model.add(solid, outer)?;
             // (Its voids: the third parameter of a simple BREP_WITH_VOIDS, the only one of the
             // complex entity's part.)
             let voids = if inst.is_complex() { inst.record("BREP_WITH_VOIDS").and_then(|v| v.first().cloned()) } else { p.get(2).cloned() };
+            let mut void_shells = Vec::new();
             if let Some(voids) = voids {
                 for v in self.list(&voids)?.to_vec() {
-                    let void = self.shell(Self::reference(&v)?)?;
-                    self.model.add(solid, void)?;
+                    void_shells.push(self.shell(Self::reference(&v)?)?);
                 }
+            }
+            // (With voids, each shell turned to enclose material as its role says, as OCCT's
+            // healing leaves them (`ShapeFix_Solid`): the outer one material, each void none.
+            // Files give a void's faces already facing into it as well as facing out of it,
+            // its oriented shell reversing them again.)
+            let enclosing = |model: &Model, shell: Shape| crate::properties::volume(model, shell).mass;
+            let outer = if !void_shells.is_empty() && enclosing(self.model, outer) < 0.0 { outer.reversed() } else { outer };
+            self.model.add(solid, outer)?;
+            for void in void_shells {
+                let void = if enclosing(self.model, void) > 0.0 { void.reversed() } else { void };
+                self.model.add(solid, void)?;
             }
             solid
         } else if let Some(p) = inst.record("EDGE_BASED_WIREFRAME_MODEL") {
@@ -2660,5 +2691,91 @@ mod tests {
         assert!(crate::validity::check(&model, solid).is_valid());
         let volume = crate::properties::volume(&model, solid).mass;
         assert!((volume - 24.0).abs() < 1e-9, "{volume}");
+    }
+
+    /// A face (read from its file) and its area and problems.
+    fn read_face(text: &str) -> (Model, Shape, f64) {
+        let mut model = Model::new();
+        let shape = read(&mut model, &mut text.as_bytes()).unwrap();
+        let area = crate::properties::area(&model, shape).mass;
+        (model, shape, area)
+    }
+
+    /// A swept spring wire's face from a robot's STEP export: a B-spline surface closed round
+    /// the wire but not periodic, bounded by two circles and no seam. Made periodic and given
+    /// its seam (as OCCT's reader does), it is the whole tube between them (68.08919 as OCCT
+    /// has it), not two loops cancelling to nothing.
+    #[test]
+    fn a_closed_b_spline_tube_without_its_seam() {
+        let (model, shape, area) = read_face(include_str!("tests/tube_without_seam.step"));
+        assert!((area - 68.089191).abs() < 1e-6 * 68.09, "area {area}");
+        let report = crate::validity::check(&model, shape);
+        assert!(report.is_valid(), "{report:?}");
+    }
+
+    /// A B-spline dome bounded by one circle round its tip, where the surface closes to a
+    /// point: given the degenerate edge there (as a sphere's cap gets one at its pole), the
+    /// cap (2.20286 as OCCT has it, within what the circle's tolerance of 3.7e-4 allows), not
+    /// a sliver beside the circle.
+    #[test]
+    fn a_b_spline_dome_round_its_tip() {
+        let (model, shape, area) = read_face(include_str!("tests/dome_round_its_tip.step"));
+        assert!((area - 2.20286).abs() < 1e-3 * 2.2, "area {area}");
+        let report = crate::validity::check(&model, shape);
+        assert!(report.is_valid(), "{report:?}");
+    }
+
+    /// A cylinder face between the turns of a thread, bounded by helices wound many times
+    /// round it: each edge's pcurve moved on by as many periods as it takes to meet the one
+    /// before (7.41299 as OCCT has it), not left in the first period, a period from it.
+    #[test]
+    fn a_thread_root_wound_many_times_round() {
+        let (model, shape, area) = read_face(include_str!("tests/thread_root.step"));
+        assert!((area - 7.41299).abs() < 5e-4 * 7.41, "area {area}");
+        let report = crate::validity::check(&model, shape);
+        assert!(report.is_valid(), "{report:?}");
+    }
+
+    /// A cylinder band (radius 2.54, 2.794 long) with three slits run into it along lines of
+    /// it from one end, each edge used there and back: the slits dropped (as OCCT's healing
+    /// drops them), the band whole, its seam added; not a slit's second use taken for a
+    /// seam's, a period over.
+    #[test]
+    fn a_band_with_slits_run_into_it() {
+        let (model, shape, area) = read_face(include_str!("tests/band_with_slits.step"));
+        let expected = 2.0 * std::f64::consts::PI * 2.54 * 2.794;
+        assert!((area - expected).abs() < 1e-9 * expected, "area {area}");
+        let report = crate::validity::check(&model, shape);
+        assert!(report.is_valid(), "{report:?}");
+    }
+
+    /// A 10 mm cube with a 2 mm cubic void whose closed shell already faces into the void,
+    /// the file reversing it again as the oriented closed shell its solid lists (as Onshape
+    /// writes voids): the void turned to enclose no material (992), not added (1008).
+    #[test]
+    fn a_void_given_facing_into_it_and_reversed() {
+        let mut model = Model::new();
+        let shape = read(&mut model, &mut include_str!("tests/void_faces_in_reversed.step").as_bytes()).unwrap();
+        let volume = crate::properties::volume(&model, shape).mass;
+        assert!((volume - 992.0).abs() < 1e-9, "volume {volume}");
+        assert!(crate::validity::check(&model, shape).is_valid());
+    }
+
+    /// A solid with a void written as ISO 10303-42 has it, and as OCCT reads it: the void an
+    /// oriented closed shell, reversed, of the closed shell facing out of it.
+    #[test]
+    fn a_void_written_as_a_reversed_oriented_closed_shell() {
+        let mut model = Model::new();
+        let outer = crate::primitives::Cuboid::new(10.0, 10.0, 10.0).build(&mut model).unwrap();
+        let inner = crate::primitives::Cuboid::new(2.0, 2.0, 2.0).build(&mut model).unwrap().moved(&Transform::translation(Vector::new(4.0, 4.0, 4.0)));
+        let solid = crate::boolean::difference(&mut model, outer, inner).unwrap();
+        let mut text = Vec::new();
+        write(&model, solid, "void", None, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("ORIENTED_CLOSED_SHELL('',*,#") && text.contains(",.F.)"), "{text}");
+        let mut back = Model::new();
+        let read_back = read(&mut back, &mut text.as_bytes()).unwrap();
+        let volume = crate::properties::volume(&back, read_back).mass;
+        assert!((volume - 992.0).abs() < 1e-9, "volume {volume}");
     }
 }
