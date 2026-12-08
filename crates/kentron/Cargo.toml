@@ -14,6 +14,7 @@ categories = ["mathematics", "graphics", "science"]
 [dependencies]
 rayon = { version = "1.11", optional = true }
 ttf-parser = { version = "0.25.1", optional = true }
+parasolid-core = { path = "../parasolid-core", optional = true }
 
 [features]
 default = ["parallel"]
@@ -21,3 +22,5 @@ default = ["parallel"]
 parallel = ["dep:rayon"]
 # Text as faces, from the glyph outlines of TrueType and OpenType fonts.
 text = ["dep:ttf-parser"]
+# Parasolid transmit files (X_T, X_B) read, through the vendored parasolid-core parser.
+parasolid = ["dep:parasolid-core"]

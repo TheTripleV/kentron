@@ -78,8 +78,15 @@ Other open items:
 
 ## Next, after the current bug list (noted 2026-12-08)
 
-- [ ] Look at parasolid-kit / parasolid-core first.
-- [ ] A better native format for kentron: read and write its own B-rep format, and read Parasolid (.x_t/.x_b) above all; write it too if feasible.
+- [x] Look at parasolid-kit / parasolid-core first. parasolid-core (MIT/Apache-2.0, `unsafe` forbidden, no OCCT) parses X_T/X_B and maps them to a plain B-rep model in about 2 s for the 67 MB robot file; it is vendored as `crates/parasolid-core` (0.4.0, commit e388542). parasolid-kit's Python side takes 18.7 s for the same read, and its OCCT conversion fails with our OCP build.
+- [x] **Read Parasolid in kentron** (`io::parasolid`, feature `parasolid`; pykentron `read_parasolid`, `read_parasolid_assembly`). Done 2026-12-08. The 2026 robot's V9.x_t reads as 895 solids in the same order as its STEP export, with names, colours and translucency, in about 53 s (bodies in parallel; 88 s summed). Against kentron's STEP read of the same model: none differ by more than 1e-3 relative, 12 by more than 1e-4 (at most 3.8e-4), 41 by more than 1e-5. On the largest differences (#880, #604, #744, #580) the STEP read itself needs edge tolerances up to 1e-2 mm while the Parasolid read is exact (≤ 6e-6 mm), so they are STEP's approximations. What Parasolid stores and STEP does not, and how kentron makes it:
+  - Rolling-ball blends (their spine and radius only): a pipe round the spine, along the part of it the blend's faces lie by. The spine is often itself an intersection curve, made over that part only.
+  - Intersection curves (the surfaces and a coarse chart): refined onto both surfaces by Newton's steps, from the chart, over the part of it the edge's vertices lie along; marched from the vertices where the chart is too sparse; past a NURBS surface's boundary on its tangent plane only where that is needed to reach the vertices. Their pcurves come from the same feet, each found from the one before, not by projection.
+  - Contact curves with a blend boundary: the support's points nearest the spine.
+  - Unit tests build small models in memory (`io/parasolid/tests.rs`: box, box with inward planes, cylinder with ring edges, assembly of placed named instances). There is no Parasolid writer to make fixture files, and the team's parts are not ours to ship.
+  - Generic kentron speedups on the way (`geometry/fit.rs`): banded elimination in `solve_dense_many`, and a bisection for the knot span. Results are identical.
+  - Still open: 490 edges keep a tolerance over 1e-3 mm (100 over 1e-2). Most are tolerant edges given only by their fins' curves (282) or trimmed curves (133), as Parasolid has them. Bodies 302/303 (4 edges, ~3 mm): a blend whose ball (10.16 mm) is larger than its spine's radius of curvature, so the pipe folds over itself there and no single pcurve follows the edge. Volume is still within 1.5e-5 of STEP, but face area is 9% high. The slowest bodies (6, 10, 43, 233: 8–20 s each) spend their time projecting pcurves for contact curves and given curves.
+- [ ] A better native format for kentron: read and write its own B-rep format; write Parasolid too if feasible.
 - [ ] For editing in a GUI, save more than geometry: names, features, sketches and the like, not only the B-rep.
 - [ ] Integrate kentron into FreeShape (https://github.com/richiewillmott/FreeShape).
 

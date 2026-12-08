@@ -163,7 +163,7 @@ impl LengthUnit {
 /// surface bounded by two loops round it, the file leaving out the seam, then gets the
 /// seam OCCT's `ShapeFix_Face::FixMissingSeam` gives it, on the periodic surface only.
 /// Other surfaces as they are.
-fn periodic_if_closed(surface: Surface) -> Surface {
+pub(crate) fn periodic_if_closed(surface: Surface) -> Surface {
     let Surface::BSpline(b) = &surface else { return surface };
     let mut analysis = crate::geometry::surface_analysis::SurfaceInverse::new(&surface);
     let (u, v) = (analysis.closed_in_u(-1.0), analysis.closed_in_v(-1.0));
@@ -2217,7 +2217,7 @@ fn within_bounds(pcurve: Curve2, made: &EdgeMade, surface: &Surface) -> Curve2 {
 
 /// The parameter range along `curve` from `start` to `end` (a whole period when the edge
 /// closes on itself).
-fn range(curve: &Curve, start: Point, end: Point, closed: bool) -> (f64, f64) {
+pub(crate) fn range(curve: &Curve, start: Point, end: Point, closed: bool) -> (f64, f64) {
     let period = curve.period();
     let param = |p: Point| match curve {
         Curve::Line(l) => (p - l.origin).dot(Vector::from(l.direction)),

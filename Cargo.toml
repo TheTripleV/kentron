@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kentron", "crates/occt-tests", "crates/pykentron"]
+members = ["crates/kentron", "crates/occt-tests", "crates/parasolid-core", "crates/pykentron"]
 
 [workspace.package]
 edition = "2021"

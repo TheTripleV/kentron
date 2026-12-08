@@ -252,6 +252,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 name = "kentron"
 version = "0.23.0"
 dependencies = [
+ "parasolid-core",
  "rayon",
  "ttf-parser",
 ]
@@ -391,6 +392,10 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "parasolid-core"
+version = "0.4.0"
 
 [[package]]
 name = "portable-atomic"

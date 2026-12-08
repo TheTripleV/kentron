@@ -1,0 +1,18 @@
+# Vendored from parasolid-kit 0.4.0 (https://github.com/monozukuri-ai/parasolid-kit, commit
+# e388542), crates/parasolid-core, unchanged but for this manifest (its workspace
+# keys written out). MIT AND Apache-2.0: see LICENSE and LICENSE-APACHE-2.0.
+[package]
+name = "parasolid-core"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Schema-aware parser core for Parasolid X_T and X_B data"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/monozukuri-ai/parasolid-kit"
+readme = "README.md"
+
+[lib]
+name = "parasolid_core"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -25,6 +25,6 @@ mimalloc = ["dep:mimalloc"]
 pyo3-build-config = "0.27"
 
 [dependencies]
-kentron = { path = "../kentron", features = ["text"] }
+kentron = { path = "../kentron", features = ["text", "parasolid"] }
 pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310"] }
 mimalloc = { version = "0.1", default-features = false, optional = true }

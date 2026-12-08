@@ -1291,12 +1291,9 @@ fn read_step(path: &str) -> PyResult<Handle> {
     with_model(|m| kentron::io::step::read(m, &mut f)).map(handle)
 }
 
-/// A STEP file's products: per root, (name, shape or None, placement rows, colour or None,
-/// children).
-#[pyfunction]
-fn read_step_assembly(py: Python<'_>, path: &str) -> PyResult<Vec<Py<PyAny>>> {
-    let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
-    let roots = with_model(|m| kentron::io::step::read_assembly(m, &mut f))?;
+/// A file's assembly nodes as Python tuples: (name, shape or None, placement rows, colour or
+/// None, children, extras).
+fn assembly_nodes(py: Python<'_>, roots: &[kentron::io::step::Node]) -> PyResult<Vec<Py<PyAny>>> {
     fn convert(py: Python<'_>, node: &kentron::io::step::Node) -> PyResult<Py<PyAny>> {
         let children = node.children.iter().map(|c| convert(py, c)).collect::<PyResult<Vec<_>>>()?;
         let shape = node.shape.map(handle);
@@ -1308,6 +1305,32 @@ fn read_step_assembly(py: Python<'_>, path: &str) -> PyResult<Vec<Py<PyAny>>> {
         Ok((node.name.clone(), shape, node.placement.rows(), color, children, extras).into_pyobject(py)?.into_any().unbind())
     }
     roots.iter().map(|n| convert(py, n)).collect()
+}
+
+/// A STEP file's products: per root, (name, shape or None, placement rows, colour or None,
+/// children).
+#[pyfunction]
+fn read_step_assembly(py: Python<'_>, path: &str) -> PyResult<Vec<Py<PyAny>>> {
+    let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
+    let roots = with_model(|m| kentron::io::step::read_assembly(m, &mut f))?;
+    assembly_nodes(py, &roots)
+}
+
+/// Reads a Parasolid transmit file's (X_T or X_B) bodies as one shape (a compound of them,
+/// placed).
+#[pyfunction]
+fn read_parasolid(path: &str) -> PyResult<Handle> {
+    let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
+    with_model(|m| kentron::io::parasolid::read(m, &mut f)).map(handle)
+}
+
+/// A Parasolid file's parts as `read_step_assembly` gives a STEP file's: per root, (name,
+/// shape or None, placement rows, colour or None, children, extras).
+#[pyfunction]
+fn read_parasolid_assembly(py: Python<'_>, path: &str) -> PyResult<Vec<Py<PyAny>>> {
+    let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
+    let roots = with_model(|m| kentron::io::parasolid::read_assembly(m, &mut f))?;
+    assembly_nodes(py, &roots)
 }
 
 /// A STEP length unit by CadQuery's name for it ("MM", "CM", "M", "KM", "INCH", "FT", "MI",
@@ -1536,6 +1559,8 @@ fn _kentron(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_brep_binary, m)?)?;
     m.add_function(wrap_pyfunction!(read_step, m)?)?;
     m.add_function(wrap_pyfunction!(read_step_assembly, m)?)?;
+    m.add_function(wrap_pyfunction!(read_parasolid, m)?)?;
+    m.add_function(wrap_pyfunction!(read_parasolid_assembly, m)?)?;
     cadquery::register(m)?;
     Ok(())
 }

@@ -22,26 +22,39 @@ fn solve_dense(rows: Vec<Vec<f64>>, rhs: Vec<[f64; 3]>) -> Option<Vec<[f64; 3]>>
 /// makes banded systems, as least-squares B-spline fits give, cheap.)
 fn solve_dense_many(mut rows: Vec<Vec<f64>>, mut rhs: Vec<Vec<[f64; 3]>>) -> Option<Vec<Vec<[f64; 3]>>> {
     let n = rows.len();
+    // Each row's first and (past its) last non-zero entry. Where the first ones never go
+    // back down the rows (a banded matrix's), elimination keeps them so (a row eliminated
+    // below a pivot starts past the pivot's column, others are left alone), and the rows a
+    // column's elimination reaches are those starting at or before it, the next ones after
+    // the pivot's: the others, zero there, would change nothing.
+    let mut start: Vec<usize> = rows.iter().map(|r| r.iter().position(|&x| x != 0.0).unwrap_or(n)).collect();
+    let mut end: Vec<usize> = rows.iter().map(|r| r.iter().rposition(|&x| x != 0.0).map_or(0, |k| k + 1)).collect();
+    let banded = start.windows(2).all(|w| w[0] <= w[1]);
     for col in 0..n {
-        let pivot = (col..n).max_by(|&a, &b| rows[a][col].abs().total_cmp(&rows[b][col].abs()))?;
+        let reach = if banded { (col..n).find(|&r| start[r] > col).unwrap_or(n) } else { n };
+        let pivot = (col..reach.max(col + 1)).max_by(|&a, &b| rows[a][col].abs().total_cmp(&rows[b][col].abs()))?;
         if rows[pivot][col].abs() < 1e-300 {
             return None;
         }
         rows.swap(col, pivot);
+        start.swap(col, pivot);
+        end.swap(col, pivot);
         for set in &mut rhs {
             set.swap(col, pivot);
         }
-        let end = (col..n).rev().find(|&k| rows[col][k] != 0.0).map_or(col + 1, |k| k + 1);
-        for r in col + 1..n {
+        let last = if banded { end[col].max(col + 1) } else { (col..n).rev().find(|&k| rows[col][k] != 0.0).map_or(col + 1, |k| k + 1) };
+        for r in col + 1..reach {
             let f = rows[r][col] / rows[col][col];
             if f == 0.0 {
                 continue;
             }
             let (above, below) = rows.split_at_mut(r);
             let (pivot_row, row) = (&above[col], &mut below[0]);
-            for k in col..end {
+            for k in col..last {
                 row[k] -= f * pivot_row[k];
             }
+            start[r] = col + 1;
+            end[r] = end[r].max(last);
             for set in &mut rhs {
                 let from = set[col];
                 for d in 0..3 {
@@ -54,8 +67,9 @@ fn solve_dense_many(mut rows: Vec<Vec<f64>>, mut rhs: Vec<Vec<[f64; 3]>>) -> Opt
     for set in &rhs {
         let mut x = vec![[0.0; 3]; n];
         for r in (0..n).rev() {
+            let upto = if banded { end[r].max(r + 1) } else { n };
             for d in 0..3 {
-                let s: f64 = (r + 1..n).map(|k| rows[r][k] * x[k][d]).sum();
+                let s: f64 = (r + 1..upto).map(|k| rows[r][k] * x[k][d]).sum();
                 x[r][d] = (set[r][d] - s) / rows[r][r];
             }
         }
@@ -125,6 +139,29 @@ fn curve_of<P: ControlPoint>(first: [f64; 3], interior: Vec<[f64; 3]>, last: [f6
     BSplineCurve::try_new(poles.into_iter().map(P::from_coords).collect(), knots, multiplicities, p).ok()
 }
 
+/// The last `k` in `[p, m)` with `flat[k] <= t < ...` a span of positive length starting at
+/// or before `t` (`p` if none), at most `m - 1`: by bisection (flat knots ascend).
+fn last_span(flat: &[f64], p: usize, m: usize, t: f64) -> usize {
+    if m <= p {
+        return p.min(m.saturating_sub(1));
+    }
+    // (The last knot in [p, m) at or before t, then back past any it repeats.)
+    let count = flat[p..m].partition_point(|&k| k <= t);
+    let mut k = match count {
+        0 => return p.min(m - 1),
+        c => p + c - 1,
+    };
+    loop {
+        if flat[k] < flat[k + 1] {
+            return k.min(m - 1);
+        }
+        if k == p {
+            return p.min(m - 1);
+        }
+        k -= 1;
+    }
+}
+
 /// The normal equations of a least-squares B-spline fit at `params` (degree `p`, flat knots,
 /// `m` poles, the end ones fixed at the end points): the basis functions at each interior
 /// parameter (non-zero over `p + 1` poles from its span's first) and the matrix of the
@@ -146,7 +183,7 @@ impl Normal {
         let bases: Vec<(usize, Vec<f64>)> = params
             .iter()
             .map(|&t| {
-                let span = (p..m).rev().find(|&k| flat[k] <= t && flat[k] < flat[k + 1]).unwrap_or(p).min(m - 1);
+                let span = last_span(flat, p, m, t);
                 let mut b = crate::geometry::bspline::basis_derivatives(flat, span, t, p, 0);
                 (span - p, b.swap_remove(0))
             })
