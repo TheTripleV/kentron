@@ -86,9 +86,20 @@ Other open items:
   - Unit tests build small models in memory (`io/parasolid/tests.rs`: box, box with inward planes, cylinder with ring edges, assembly of placed named instances). There is no Parasolid writer to make fixture files, and the team's parts are not ours to ship.
   - Generic kentron speedups on the way (`geometry/fit.rs`): banded elimination in `solve_dense_many`, and a bisection for the knot span. Results are identical.
   - Still open: 490 edges keep a tolerance over 1e-3 mm (100 over 1e-2). Most are tolerant edges given only by their fins' curves (282) or trimmed curves (133), as Parasolid has them. Bodies 302/303 (4 edges, ~3 mm): a blend whose ball (10.16 mm) is larger than its spine's radius of curvature, so the pipe folds over itself there and no single pcurve follows the edge. Volume is still within 1.5e-5 of STEP, but face area is 9% high. The slowest bodies (6, 10, 43, 233: 8–20 s each) spend their time projecting pcurves for contact curves and given curves.
-- [ ] A better native format for kentron: read and write its own B-rep format; write Parasolid too if feasible.
-- [ ] For editing in a GUI, save more than geometry: names, features, sketches and the like, not only the B-rep.
-- [ ] Integrate kentron into FreeShape (https://github.com/richiewillmott/FreeShape).
+- [x] **kentron's own documents** (`.kentron`; `io::document`, with a dependency-free JSON reader and writer in `io::json`; pykentron `write_document`, `read_document`, `subshape_index`). Done 2026-12-08. One file of named, length-prefixed sections:
+  - `shapes`: the exact B-rep, as OCCT's binary BRep (lossless; OCCT and FreeCAD read it as it is).
+  - `tree`: JSON with the product structure (names, colours and opacity, placements, materials, layers, shared products), plus names and colours of faces, edges and wires, by their index in `TopExp::MapShapes` order.
+  - `design`: the application's own design (features, sketches, constraints, variables), kept verbatim with its media type.
+  - Other sections an application adds, kept as they are by readers that don't know them.
+  - The 2026 robot's V9.x_t takes 53 s to read as Parasolid. Saved as `.kentron` it reads back in 1.1 s, with identical names, placements, colours and face names, and volumes equal to 2e-15. But it is 222 MB against the X_T's 67 MB: the refined intersection curves are dense, and there is no compression yet (that would need a dependency, or curves made coarser).
+- [x] **Names, features and sketches for GUI editing.** kentron doesn't rebuild designs, so a document keeps the application's design whole next to its result. It also names B-rep entities (a feature's name on the faces it made, face colours) so they survive a save. FreeShape stores its whole Part Studio there.
+- [x] **FreeShape integration** (`vendor/FreeShape`, branch `kentron`, local commit bf53ca0; FreeShape is GPL-3.0, which can be combined with kentron's AGPL-3.0). With pykentron importable:
+  - Parasolid import (Open and Import, with names, colours and face colours).
+  - Open/Save as/Export `.kentron`: the Part Studio's features and sketches, plus the exact parts.
+  - `FREESHAPE_KERNEL=kentron` runs booleans in kentron, with OCCT as the fallback.
+  - On FreeShape's 755 runnable non-GUI tests (pytest, PySide6, ezdxf and gmsh aren't installed here, so a small stand-in runs them), results with kentron's booleans match OCCT's exactly; kentron does 916 of the 917 booleans.
+  - kentron issue found on the way: some section edges on B-spline surfaces (FreeShape's threads) are written with OCCT's "same parameter" flag unset, so OCCT's checker rejects their faces until `BRepLib::SameParameter` sets it (the bridge does this). kentron's own checker passes them.
+- [ ] Write Parasolid (X_T/X_B).
 
 ## Speed (measured 2026-12-07; samply on the 100 slowest corpus pairs, single-threaded)
 

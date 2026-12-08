@@ -1302,6 +1302,8 @@ fn assembly_nodes(py: Python<'_>, roots: &[kentron::io::step::Node]) -> PyResult
         let subshapes: Vec<_> = node.subshapes.iter().map(|s| (handle(s.shape), s.name.clone(), s.color.map(|c| (c[0], c[1], c[2], c[3])), s.layer.clone())).collect();
         extras.set_item("subshapes", subshapes)?;
         extras.set_item("material", node.material.as_ref().map(|m| (m.name.clone(), m.description.clone(), m.density, m.density_unit.clone())))?;
+        extras.set_item("definition", node.definition)?;
+        extras.set_item("layer", node.layer.clone())?;
         Ok((node.name.clone(), shape, node.placement.rows(), color, children, extras).into_pyobject(py)?.into_any().unbind())
     }
     roots.iter().map(|n| convert(py, n)).collect()
@@ -1314,6 +1316,94 @@ fn read_step_assembly(py: Python<'_>, path: &str) -> PyResult<Vec<Py<PyAny>>> {
     let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
     let roots = with_model(|m| kentron::io::step::read_assembly(m, &mut f))?;
     assembly_nodes(py, &roots)
+}
+
+/// A node of `read_step_assembly`'s form, (name, shape or None, placement rows or None,
+/// colour (r, g, b[, opacity]) or None, children, extras or None), as kentron's.
+fn node_of(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<kentron::io::step::Node> {
+    use kentron::io::step::{Material, Node, Subshape};
+    if depth > 256 {
+        return Err(PyValueError::new_err("a document tree nested too deep"));
+    }
+    type Tuple<'py> = (String, Option<Handle>, Option<[[f64; 4]; 3]>, Option<Vec<f64>>, Vec<Bound<'py, PyAny>>, Option<Bound<'py, pyo3::types::PyDict>>);
+    let (name, shape, rows, color, children, extras): Tuple<'_> = obj.extract()?;
+    let placement = match rows {
+        Some(r) => Transform::from_rows(r).ok_or_else(|| PyValueError::new_err(format!("node {name:?}: a placement that is not one")))?,
+        None => Transform::IDENTITY,
+    };
+    let (color, alpha) = match color.as_deref() {
+        None => (None, None),
+        Some([r, g, b]) => (Some([*r, *g, *b]), None),
+        Some([r, g, b, a]) => (Some([*r, *g, *b]), (*a < 1.0).then_some(*a)),
+        Some(_) => return Err(PyValueError::new_err(format!("node {name:?}: a colour of 3 or 4 numbers"))),
+    };
+    let mut node = Node { name, shape: shape.map(|h| h.shape), color, alpha, placement, ..Node::default() };
+    if let Some(extras) = extras {
+        if let Some(subs) = extras.get_item("subshapes")? {
+            for sub in subs.try_iter()? {
+                let (h, name, color, layer): (Handle, Option<String>, Option<(f64, f64, f64, f64)>, Option<String>) = sub?.extract()?;
+                node.subshapes.push(Subshape { shape: h.shape, name, color: color.map(|c| [c.0, c.1, c.2, c.3]), layer });
+            }
+        }
+        if let Some(m) = extras.get_item("material")? {
+            let m: Option<(String, String, f64, String)> = m.extract()?;
+            node.material = m.map(|(name, description, density, density_unit)| Material { name, description, density, density_unit });
+        }
+        if let Some(d) = extras.get_item("definition")? {
+            node.definition = d.extract()?;
+        }
+        if let Some(l) = extras.get_item("layer")? {
+            node.layer = l.extract()?;
+        }
+    }
+    for c in &children {
+        node.children.push(node_of(c, depth + 1)?);
+    }
+    Ok(node)
+}
+
+/// Where `sub` is among `subshapes(shape, sub's kind)` (whatever its orientation), or None.
+#[pyfunction]
+fn subshape_index(shape: Handle, sub: Handle) -> PyResult<Option<usize>> {
+    with_model(|m| Ok(kentron::io::document::distinct(m, shape.shape, sub.shape.kind()).iter().position(|s| s.node == sub.shape.node && s.placement == sub.shape.placement)))
+}
+
+/// Writes a kentron document (`.kentron`): `roots` in `read_step_assembly`'s form (their
+/// shapes exact, names and colours of faces and edges in each node's extras' "subshapes"),
+/// with an application's `design` (bytes, of the media type `design_type`) kept as given, a
+/// dict of text `properties`, and a dict of other `sections` (name -> bytes).
+#[pyfunction]
+#[pyo3(signature = (path, roots, design=None, design_type=None, properties=None, sections=None))]
+fn write_document(
+    path: &str,
+    roots: Vec<Bound<'_, PyAny>>,
+    design: Option<Vec<u8>>,
+    design_type: Option<String>,
+    properties: Option<Vec<(String, String)>>,
+    sections: Option<Vec<(String, Vec<u8>)>>,
+) -> PyResult<()> {
+    use kentron::io::document::{Design, Document};
+    let roots = roots.iter().map(|r| node_of(r, 0)).collect::<PyResult<Vec<_>>>()?;
+    let design = design.map(|data| Design { kind: design_type.unwrap_or_else(|| "application/octet-stream".into()), data });
+    let document = Document { roots, properties: properties.unwrap_or_default(), design, sections: sections.unwrap_or_default() };
+    let mut bytes = Vec::new();
+    with_model(|m| kentron::io::document::write(m, &document, &mut bytes))?;
+    // (Whole, or not at all: written beside it, then put in its place.)
+    let partial = format!("{path}.partial");
+    std::fs::write(&partial, &bytes).and_then(|_| std::fs::rename(&partial, path)).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))
+}
+
+/// Reads a kentron document: (roots in `read_step_assembly`'s form, design bytes or None,
+/// design type or None, properties as a list of pairs, other sections as a list of pairs).
+#[pyfunction]
+fn read_document(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+    let mut f = std::fs::File::open(path).map_err(|e| PyValueError::new_err(format!("{path}: {e}")))?;
+    let document = with_model(|m| kentron::io::document::read(m, &mut f))?;
+    let roots = assembly_nodes(py, &document.roots)?;
+    let design = document.design.as_ref().map(|d| pyo3::types::PyBytes::new(py, &d.data).unbind());
+    let kind = document.design.as_ref().map(|d| d.kind.clone());
+    let sections: Vec<(String, Py<pyo3::types::PyBytes>)> = document.sections.iter().map(|(n, b)| (n.clone(), pyo3::types::PyBytes::new(py, b).unbind())).collect();
+    Ok((roots, design, kind, document.properties.clone(), sections).into_pyobject(py)?.into_any().unbind())
 }
 
 /// Reads a Parasolid transmit file's (X_T or X_B) bodies as one shape (a compound of them,
@@ -1561,6 +1651,9 @@ fn _kentron(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_step_assembly, m)?)?;
     m.add_function(wrap_pyfunction!(read_parasolid, m)?)?;
     m.add_function(wrap_pyfunction!(read_parasolid_assembly, m)?)?;
+    m.add_function(wrap_pyfunction!(write_document, m)?)?;
+    m.add_function(wrap_pyfunction!(read_document, m)?)?;
+    m.add_function(wrap_pyfunction!(subshape_index, m)?)?;
     cadquery::register(m)?;
     Ok(())
 }
