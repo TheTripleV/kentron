@@ -501,7 +501,12 @@ impl<'a> Reader<'a> {
             let q = pc.point(t);
             s.point(q.x, q.y)
         };
-        let three_d = through_function(&mut { at }, lo, hi)?;
+        // (Its curve in the parameters may turn at its knots: a polyline's does.)
+        let breaks: Vec<f64> = match &pc {
+            Curve2::BSpline(b) => b.knots().iter().copied().filter(|&k| k > lo && k < hi).collect(),
+            _ => Vec::new(),
+        };
+        let three_d = through_function(&mut { at }, lo, hi, &breaks)?;
         Ok((pc, three_d))
     }
 
@@ -750,6 +755,38 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
+    /// An edge's curve made from its fins' surfaces (the surfaces their curves lie in), two
+    /// of them, intersected along the chord between its two distinct vertices.
+    fn between_fins(&mut self, id: BrepId, fins: &[&ps::HalfEdge], ends: [Option<BrepId>; 2]) -> Option<BSplineCurve> {
+        let mut surfaces: Vec<BrepId> = Vec::new();
+        for f in fins {
+            let mut c = f.curve;
+            for _ in 0..8 {
+                match c.and_then(|c| self.curve_def(c).ok()).map(|d| &d.kind) {
+                    Some(CurveKind::Trimmed { basis_curve, .. }) => c = Some(*basis_curve),
+                    Some(CurveKind::SurfaceParametric { surface, .. }) => {
+                        if !surfaces.contains(surface) {
+                            surfaces.push(*surface);
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let [Some(a), Some(b)] = ends else { return None };
+        if surfaces.len() != 2 || a == b {
+            return None;
+        }
+        let raw = |v: BrepId| {
+            let v = self.at.vertices.get(&v).map(|&i| &self.m.vertices[i])?;
+            self.at.points.get(&v.point).map(|&i| self.m.points[i].position)
+        };
+        let chart = [raw(a)?, raw(b)?];
+        let focus = [point(chart[0]), point(chart[1])];
+        self.intersection(id, [surfaces[0], surfaces[1]], &chart, &focus, EDGE_REACH, 1e-3).ok()
+    }
+
     fn edge(&mut self, id: BrepId) -> Result<EdgeMade> {
         if let Some(e) = self.edges.get(&id) {
             return Ok(e.clone());
@@ -776,13 +813,23 @@ impl<'a> Reader<'a> {
             }
         }
         self.focus.clear();
-        let Some((curve_id, curve)) = found else {
-            return Err(match failure {
-                Some(err) => invalid(format!("edge {id}: {err}")),
-                None => invalid(format!("edge {id} has no curve")),
-            });
+        let (curve_id, curve, same_sense) = match found {
+            Some((c, curve)) => {
+                let def = self.curve_def(c)?;
+                (Some(c), curve, self.runs_along(def)?)
+            }
+            // None of them made (fins' curves in the parameters of blends, say): the
+            // intersection of its fins' surfaces, between its vertices (start to end).
+            None => match self.between_fins(id, &fins, [e.start_vertex, e.end_vertex]) {
+                Some(curve) => (None, Curve::BSpline(curve), true),
+                None => {
+                    return Err(match failure {
+                        Some(err) => invalid(format!("edge {id}: {err}")),
+                        None => invalid(format!("edge {id} has no curve")),
+                    });
+                }
+            },
         };
-        let def = self.curve_def(curve_id)?;
         // The curves in surfaces' parameters it comes with.
         let mut pcurves = Vec::new();
         for c in std::iter::once(e.curve).chain(fins.iter().map(|f| f.curve)).flatten() {
@@ -794,8 +841,16 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        // (And those made with an intersection curve, its own or a trim's basis.)
-        let mut basis = Some(curve_id);
+        // (And those made with an intersection curve, its own or a trim's basis, or for
+        // the edge itself.)
+        if curve_id.is_none() {
+            for (s, pc) in self.made_pcurves.get(&id).into_iter().flatten() {
+                if !pcurves.iter().any(|(t, _): &(BrepId, Curve2)| t == s) {
+                    pcurves.push((*s, pc.clone()));
+                }
+            }
+        }
+        let mut basis = curve_id;
         for _ in 0..8 {
             let Some(c) = basis else { break };
             for (s, pc) in self.made_pcurves.get(&c).into_iter().flatten() {
@@ -809,7 +864,6 @@ impl<'a> Reader<'a> {
             };
         }
         let tolerance = e.tolerance.map_or(crate::tolerance::LINEAR, |t| (t * SCALE).max(crate::tolerance::LINEAR));
-        let same_sense = self.runs_along(def)?;
         let (start, end, closed) = match (e.start_vertex, e.end_vertex) {
             (Some(a), Some(b)) => (self.vertex(a)?, self.vertex(b)?, a == b),
             // A ring edge (a closed curve without vertices): one at the curve's start.
@@ -1074,12 +1128,16 @@ impl<'a> Reader<'a> {
         }
         let made = if body.kind == ps::BodyKind::Solid {
             let solid = self.model.new_empty(NodeKind::Solid);
-            // (The outer shell enclosing material, each void none.)
-            let enclosing = |model: &Model, shell: Shape| crate::properties::volume(model, shell).mass;
-            let mut ordered: Vec<(f64, Shape)> = made_shells.iter().map(|&s| (enclosing(self.model, s), s)).collect();
-            ordered.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
-            for (k, (v, s)) in ordered.into_iter().enumerate() {
-                let s = if (k == 0) == (v < 0.0) { s.reversed() } else { s };
+            // (The outer shell first: the one whose box is the largest, as it encloses the
+            // voids. Each faces as the file has it, its faces' backs or fronts to the solid
+            // region; it isn't measured, which with dense curves round a face takes long.)
+            let size = |model: &Model, shell: Shape| {
+                let b = crate::properties::bounding_box(model, shell);
+                if b.min.x <= b.max.x { b.min.distance(b.max) } else { 0.0 }
+            };
+            let mut ordered: Vec<(f64, Shape)> = if made_shells.len() == 1 { vec![(0.0, made_shells[0])] } else { made_shells.iter().map(|&s| (size(self.model, s), s)).collect() };
+            ordered.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, s) in ordered {
                 self.model.add(solid, s)?;
             }
             solid
@@ -1712,7 +1770,7 @@ fn contact_curve(chart: &[ps::Vector3], spine: &Curve, support: &mut OnSurface, 
         return None;
     }
     let mut foot = |s: f64| support.foot(spine.point(t0 + (t1 - t0) * s)).0;
-    let curve = through_function(&mut foot, 0.0, 1.0).ok()?;
+    let curve = through_function(&mut foot, 0.0, 1.0, &[]).ok()?;
     let (a, b) = (curve.first_parameter(), curve.last_parameter());
     let curve = Curve::BSpline(curve);
     let near = |p: Point, within: f64| crate::geometry::extrema::nearest_on_curve(p, &curve, a, b).point.distance(p) <= within;
@@ -1721,24 +1779,43 @@ fn contact_curve(chart: &[ps::Vector3], spine: &Curve, support: &mut OnSurface, 
     by.then_some(curve)
 }
 
-/// A cubic B-spline through points of `at` over `[lo, hi]` at their own parameters: 8 at
-/// first, evenly spaced, doubled until within 1e-7 mm of `at` halfway between them (or 4096
-/// are reached).
-fn through_function(at: &mut dyn FnMut(f64) -> Point, lo: f64, hi: f64) -> Result<BSplineCurve> {
-    let mut n = 8;
+/// A cubic B-spline through points of `at` over `[lo, hi]` at their own parameters: 8 evenly
+/// spaced at first, and at the `breaks` (where `at` may turn), with points added halfway
+/// between those the curve strays from `at` by more than 1e-7 mm (until it doesn't, or there
+/// are 4096): many only where `at` turns sharply.
+fn through_function(at: &mut dyn FnMut(f64) -> Point, lo: f64, hi: f64, breaks: &[f64]) -> Result<BSplineCurve> {
+    let mut params: Vec<f64> = (0..=8).map(|i| lo + (hi - lo) * f64::from(i) / 8.0).chain(breaks.iter().copied()).collect();
+    params.sort_by(f64::total_cmp);
+    let close = 1e-12 * (hi - lo).abs().max(1.0);
+    params.dedup_by(|b, a| (*b - *a).abs() <= close);
+    let mut points: Vec<Point> = params.iter().map(|&t| at(t)).collect();
     loop {
-        let params: Vec<f64> = (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect();
-        let points: Vec<Point> = params.iter().map(|&t| at(t)).collect();
         let curve = crate::geometry::fit::interpolate_with_parameters(&points, &params)?;
-        let mut error: f64 = 0.0;
-        for w in params.windows(2) {
-            let t = 0.5 * (w[0] + w[1]);
-            error = error.max(curve.point(t).distance(at(t)));
+        let mut next_params = Vec::with_capacity(2 * params.len());
+        let mut next_points = Vec::with_capacity(2 * params.len());
+        let mut added = 0;
+        for i in 0..params.len() {
+            next_params.push(params[i]);
+            next_points.push(points[i]);
+            if i + 1 == params.len() {
+                break;
+            }
+            let t = 0.5 * (params[i] + params[i + 1]);
+            if t - params[i] <= close {
+                continue;
+            }
+            let p = at(t);
+            if curve.point(t).distance(p) > 1e-7 && params.len() + added < 4096 {
+                next_params.push(t);
+                next_points.push(p);
+                added += 1;
+            }
         }
-        if error <= 1e-7 || n >= 4096 {
+        if added == 0 {
             return Ok(curve);
         }
-        n *= 2;
+        params = next_params;
+        points = next_points;
     }
 }
 
