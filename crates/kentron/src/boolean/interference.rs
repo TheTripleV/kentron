@@ -1,6 +1,7 @@
 //! How two solids meet: the volume they share and the gap between them.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::math::Point;
 use crate::topology::{Model, NodeKind, Shape};
 
 /// How two solids meet, as they stand: the volume they share, and the gap between them.
@@ -15,14 +16,56 @@ pub struct Interference {
 
 /// How solids `a` and `b` meet: overlapping, a volume above zero and no gap; touching, no
 /// volume and no gap; apart, no volume and the gap between them.
+///
+/// An error where their common comes out empty though a point of one's boundary lies inside
+/// the other, deeper than [`DEPTH`]: the common was missed (as where a tolerant edge kept a
+/// section from closing), and taking the solids as apart would hide an overlap.
 pub fn interference(model: &mut Model, a: Shape, b: Shape) -> Result<Interference> {
     let common = super::intersection(model, a, b)?;
     if model.explore(common, NodeKind::Solid).next().is_some() {
         let volume = crate::properties::volume(model, common).mass;
         return Ok(Interference { volume, gap: 0.0 });
     }
+    if let Some((p, depth)) = boundary_point_inside(model, a, b)? {
+        return Err(Error::Failed(format!("the solids' common came out empty, but a point of one's boundary, ({:.6}, {:.6}, {:.6}), lies {depth:.3e} inside the other", p.x, p.y, p.z)));
+    }
     let gap = crate::distance::distance(model, a, b)?.value;
     Ok(Interference { volume: 0.0, gap })
+}
+
+/// How far inside the other solid a point of one's boundary may lie with their common empty
+/// (as far as tolerant faces stray, read from a file: within this, they touch).
+pub const DEPTH: f64 = 1e-2;
+
+/// A node of either solid's mesh (within the other's box) inside the other deeper than
+/// [`DEPTH`], with how deep.
+fn boundary_point_inside(model: &mut Model, a: Shape, b: Shape) -> Result<Option<(Point, f64)>> {
+    for (x, y) in [(a, b), (b, a)] {
+        let held = crate::properties::bounding_box(model, y);
+        if held.is_empty() {
+            continue;
+        }
+        // (Coarsely: an overlap missed is as deep as the parts' features, not a hair.)
+        let size = crate::properties::bounding_box(model, x);
+        let size = if size.is_empty() { 0.0 } else { size.min.distance(size.max) };
+        let options = crate::meshing::MeshOptions { deflection: 1e-2 * size.max(1e-6), angle: 0.5, relative: false };
+        let (nodes, _) = crate::meshing::triangulate(model, x, options)?;
+        let near: Vec<Point> = nodes.into_iter().filter(|&p| held.contains(p)).collect();
+        if near.is_empty() {
+            continue;
+        }
+        let classifier = super::PointClassifier::new(model, y)?;
+        for p in near {
+            if classifier.locate(p) != super::PointLocation::Inside {
+                continue;
+            }
+            let depth = crate::distance::nearest_faces(model, y, p, 0.0)?.first().map_or(f64::INFINITY, |f| f.distance);
+            if depth > DEPTH {
+                return Ok(Some((p, depth)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -44,6 +87,21 @@ mod tests {
 
     fn close(found: f64, expected: f64, relative: f64) {
         assert!((found - expected).abs() <= relative * expected.abs().max(1e-300), "{found} != {expected}");
+    }
+
+    /// Two parts of a robot that overlap by 0.005 mm³ (OCCT), their common coming out empty:
+    /// a point of one's boundary lies 0.013 inside the other, so they are not taken as only
+    /// touching.
+    #[test]
+    fn an_empty_common_with_a_boundary_point_inside_is_an_error() {
+        let mut model = Model::new();
+        let mut read = |text: &str| crate::io::brep::read(&mut model, &mut text.as_bytes()).unwrap();
+        let a = read(include_str!("tests/robot_open_difference_a.brep"));
+        let b = read(include_str!("tests/robot_open_difference_b.brep"));
+        match interference(&mut model, a, b) {
+            Err(_) => {}
+            Ok(i) => assert!(i.volume > 0.0, "{i:?}"),
+        }
     }
 
     /// A 4 x 3 x 2 box and a cube of 3 overlapping it from several places, both turned: they

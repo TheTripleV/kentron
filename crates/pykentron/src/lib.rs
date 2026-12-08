@@ -977,6 +977,13 @@ fn difference(a: Handle, b: Handle) -> PyResult<Handle> {
     with_model(|m| boolean::difference(m, a.shape, b.shape)).map(handle)
 }
 
+/// How two solids meet: the volume they share and the gap between them (an error where
+/// their common comes out empty with a point of one's boundary inside the other).
+#[pyfunction]
+fn interference(a: Handle, b: Handle) -> PyResult<(f64, f64)> {
+    with_model(|m| boolean::interference(m, a.shape, b.shape)).map(|i| (i.volume, i.gap))
+}
+
 #[pyfunction]
 fn intersection(a: Handle, b: Handle) -> PyResult<Handle> {
     with_model(|m| boolean::intersection(m, a.shape, b.shape)).map(handle)
@@ -1503,6 +1510,7 @@ fn _kentron(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(revolve_recorded, m)?)?;
     m.add_function(wrap_pyfunction!(make_loft_recorded, m)?)?;
     m.add_function(wrap_pyfunction!(difference, m)?)?;
+    m.add_function(wrap_pyfunction!(interference, m)?)?;
     m.add_function(wrap_pyfunction!(intersection, m)?)?;
     m.add_function(wrap_pyfunction!(section, m)?)?;
     m.add_function(wrap_pyfunction!(volume, m)?)?;
