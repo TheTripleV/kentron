@@ -750,6 +750,26 @@ fn run_with_sections(model: &mut Model, a: Shape, b: Shape, operation: Operation
             return Ok((r, s));
         }
     }
+    // (Or, for an intersection, A less what of A is outside B (A − (A − B)), where both
+    // differences close: the same solid, as a robot's two near-duplicate engraved plates,
+    // whose common lost an engraving's outline where the plates' faces coincide, and whose
+    // differences both close (2864.6305; next.BREP 2864.6198). The sections those of the
+    // first attempt, where it was built.)
+    // (Each difference with the fallbacks above, which an error ends where its shells stay
+    // open.)
+    if operation == Operation::Intersection {
+        if let Ok((outside, _)) = run_with_sections(model, a, b, Operation::Difference) {
+            if let Ok((r, s)) = run_with_sections(model, a, outside, Operation::Difference) {
+                if closed_shells(model, r) {
+                    let sections = match &first {
+                        Ok((_, s, _)) => s.clone(),
+                        Err(_) => s,
+                    };
+                    return Ok((r, sections));
+                }
+            }
+        }
+    }
     // (Not a result with a shell left open that the operands' were not: its volume is
     // meaningless, as a robot's parts' difference larger than the part. An error, as
     // [`united_closed`] gives.)
@@ -2108,6 +2128,15 @@ mod tests {
     #[test]
     fn a_slot_crossed_by_a_face_with_an_inflated_tolerance() {
         robot_common(include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_a.brep"), include_str!("tests/robot_slot_by_inflated_ellipse_tolerance_b.brep"), 2120.791531);
+    }
+
+    /// Two near-duplicate plates of a robot (one engraved), cropped: their common leaves a
+    /// shell open by every way tried, where their faces coincide, but both differences close.
+    /// Taken as A − (A − B) (the whole plates: 2864.6303 against next.BREP 2864.6198 and
+    /// OCCT 2865.4452).
+    #[test]
+    fn a_common_left_open_taken_as_a_less_what_is_outside() {
+        robot_common(include_str!("tests/robot_engraved_plates_common_a.brep"), include_str!("tests/robot_engraved_plates_common_b.brep"), 18.268428);
     }
 
     /// Two meshing gears (cropped to where their teeth overlap), their teeth B-spline strips
