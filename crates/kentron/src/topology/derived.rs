@@ -13,7 +13,48 @@ use super::entities::{EdgeId, FaceId};
 use super::id::{Id, NodeId};
 use super::Model;
 
-type Entries = crate::hashing::FastMap<(NodeId, TypeId), (u64, Arc<dyn Any + Send + Sync>)>;
+type Key = (NodeId, TypeId);
+type Value = (u64, Arc<dyn Any + Send + Sync>);
+type Map = crate::hashing::FastMap<Key, Value>;
+
+/// The kept values in two generations: those kept or used since the young one last filled,
+/// and those from before. When the young one fills it becomes the old one, and the old
+/// one's values not used since are dropped: what is in use stays, where dropping every value
+/// at once made a part's face data be computed again for each pair it is in (the robot's
+/// slowest corpus pairs, repeated on the same parts, 2.1 times slower).
+#[derive(Default, Clone)]
+struct Entries {
+    young: Map,
+    old: Map,
+}
+
+impl Entries {
+    /// The value kept for `key`, moved into the young generation where it was old.
+    fn get(&mut self, key: &Key) -> Option<&Value> {
+        if !self.young.contains_key(key) {
+            let value = self.old.remove(key)?;
+            let dropped = self.insert(*key, value);
+            if !dropped.is_empty() {
+                std::thread::spawn(move || drop(dropped));
+            }
+        }
+        self.young.get(key)
+    }
+
+    /// Keeps `value` for `key`, in the young generation; the old generation's values (to be
+    /// dropped by the caller) if that was full.
+    #[must_use]
+    fn insert(&mut self, key: Key, value: Value) -> Map {
+        let dropped = if self.young.len() >= CAPACITY && !self.young.contains_key(&key) { std::mem::replace(&mut self.old, std::mem::take(&mut self.young)) } else { Map::default() };
+        self.old.remove(&key);
+        self.young.insert(key, value);
+        dropped
+    }
+
+    fn len(&self) -> usize {
+        self.young.len() + self.old.len()
+    }
+}
 
 /// The cache of derived values of a [`Model`], shared by the threads reading the model
 /// (locked only to look values up and to keep them, not while computing them).
@@ -32,15 +73,18 @@ impl Derived {
 impl Derived {
     /// Forgets every kept value.
     pub(crate) fn clear(&self) {
-        self.lock().clear();
+        let dropped = std::mem::take(&mut *self.lock());
+        drop(dropped);
     }
 
     /// Forgets the values derived from nodes for which `keep` is false.
     pub(crate) fn retain_nodes(&self, keep: impl Fn(NodeId) -> bool) {
         let dropped: Vec<_> = {
             let mut entries = self.lock();
-            let dropped = entries.extract_if(|key, _| !keep(key.0)).collect();
-            entries.shrink_to_fit();
+            let mut dropped: Vec<_> = entries.young.extract_if(|key, _| !keep(key.0)).collect();
+            dropped.extend(entries.old.extract_if(|key, _| !keep(key.0)));
+            entries.young.shrink_to_fit();
+            entries.old.shrink_to_fit();
             dropped
         };
         // (Freed with the lock released.)
@@ -64,8 +108,8 @@ impl std::fmt::Debug for Derived {
     }
 }
 
-/// Values kept at most; beyond, the cache starts afresh.
-const CAPACITY: usize = 1 << 18;
+/// Values kept in the young generation at most (so twice that in all).
+const CAPACITY: usize = 1 << 20;
 
 /// A step of the fingerprint hash.
 fn mix(hash: u64, value: u64) -> u64 {
@@ -116,9 +160,7 @@ impl Model {
             let mut entries = self.derived.lock();
             let key = (node, TypeId::of::<T>());
             let value = update(entries.get(&key).and_then(|(_, v)| v.downcast_ref::<T>()));
-            let old = if entries.len() >= CAPACITY { std::mem::take(&mut *entries) } else { Default::default() };
-            entries.insert(key, (fingerprint, Arc::new(value) as Arc<dyn Any + Send + Sync>));
-            old
+            entries.insert(key, (fingerprint, Arc::new(value) as Arc<dyn Any + Send + Sync>))
         };
         if !old.is_empty() {
             std::thread::spawn(move || drop(old));
@@ -129,12 +171,10 @@ impl Model {
     pub(crate) fn keep_derived<T: Any + Send + Sync>(&self, node: NodeId, fingerprint: u64, value: Arc<T>) {
         let old = {
             let mut entries = self.derived.lock();
-            let old = if entries.len() >= CAPACITY { std::mem::take(&mut *entries) } else { Default::default() };
-            entries.insert((node, TypeId::of::<T>()), (fingerprint, value as Arc<dyn Any + Send + Sync>));
-            old
+            entries.insert((node, TypeId::of::<T>()), (fingerprint, value as Arc<dyn Any + Send + Sync>))
         };
-        // (Dropped with the lock released, and a full cache's many values on a thread of
-        // their own: freeing them all takes long, and nothing waits for it.)
+        // (Dropped with the lock released, and a full generation's many values on a thread
+        // of their own: freeing them all takes long, and nothing waits for it.)
         if !old.is_empty() {
             std::thread::spawn(move || drop(old));
         }
