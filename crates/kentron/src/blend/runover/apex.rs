@@ -151,8 +151,9 @@ pub(in crate::blend) fn roll_past(model: &mut Model, shape: Shape, apex: &Apex) 
     let profile = super::polygon(model, &[on_axis, start, apex.vertex + apex.inward[0] * apex.rim, apex.vertex])?;
     let profile = make::planar_face(model, profile)?;
     let cap_wedge = crate::sweep::revolve(model, profile, axis, alpha)?.shape;
-    let cut = boolean::difference(model, shape, wedge).map_err(|e| Error::Failed(format!("cutting the wedge past a rim's torus: {e}")))?;
-    let cut = boolean::difference(model, cut, cap_wedge).map_err(|e| Error::Failed(format!("cutting the wedge past a rim's torus: {e}")))?;
+    // (Its shells closed or not: only its faces off the wedges are kept.)
+    let cut = boolean::difference_open(model, shape, wedge).map_err(|e| Error::Failed(format!("cutting the wedge past a rim's torus: {e}")))?;
+    let cut = boolean::difference_open(model, cut, cap_wedge).map_err(|e| Error::Failed(format!("cutting the wedge past a rim's torus: {e}")))?;
     // The faces the wedges leave: not those on their boundaries.
     let (in_wedge, in_cap) = (boolean::PointClassifier::new(model, wedge)?, boolean::PointClassifier::new(model, cap_wedge)?);
     let mut faces = Vec::new();

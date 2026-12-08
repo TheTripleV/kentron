@@ -272,6 +272,17 @@ thread_local! {
     /// Set while [`cells`] splits shapes (which itself runs these operations): there an
     /// operand's solids are taken one by one.
     static SPLITTING_CELLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while [`difference_open`] runs: a result with a shell left open is taken.
+    static OPEN_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`difference`], a result with a shell left open taken (where [`difference`] gives an
+/// error): for callers keeping only some of its faces.
+pub(crate) fn difference_open(model: &mut Model, a: Shape, b: Shape) -> Result<Shape> {
+    let before = OPEN_TAKEN.with(|o| o.replace(true));
+    let result = difference(model, a, b);
+    OPEN_TAKEN.with(|o| o.set(before));
+    result
 }
 
 /// For operands made of solids meeting one another: the operation by [`combine`], their
@@ -738,6 +749,12 @@ fn run_with_sections(model: &mut Model, a: Shape, b: Shape, operation: Operation
         if let Ok((r, s, true)) = each_region(|| run_tolerant(model, a, b, operation)) {
             return Ok((r, s));
         }
+    }
+    // (Not a result with a shell left open that the operands' were not: its volume is
+    // meaningless, as a robot's parts' difference larger than the part. An error, as
+    // [`united_closed`] gives.)
+    if first.as_ref().is_ok_and(|r| !r.2) && !OPEN_TAKEN.with(|o| o.get()) && closed_shells(model, a) && closed_shells(model, b) {
+        return Err(Error::Failed("the result left a shell open that the operands' were not".into()));
     }
     first.map(|(r, s, _)| (r, s))
 }
@@ -2052,6 +2069,25 @@ mod tests {
         let common = intersection(&mut model, a, b).unwrap();
         let volume = properties::volume(&model, common).mass;
         assert!((volume - occt).abs() <= 1e-4 * occt, "{volume} against OCCT's {occt}");
+    }
+
+    /// Two parts of a robot that touch (OCCT: 0.005 mm³ in common), whose difference leaves a
+    /// shell open by every way tried: an error, not a solid larger than the part it was cut
+    /// from (1419.03 against the part's 1418.15).
+    #[test]
+    fn a_difference_left_open_is_an_error() {
+        let mut model = Model::new();
+        let mut read = |text: &str| crate::io::brep::read(&mut model, &mut text.as_bytes()).unwrap();
+        let a = read(include_str!("tests/robot_open_difference_a.brep"));
+        let b = read(include_str!("tests/robot_open_difference_b.brep"));
+        match difference(&mut model, a, b) {
+            Err(_) => {}
+            Ok(result) => {
+                assert!(closed_shells(&model, result));
+                let volume = properties::volume(&model, result).mass;
+                assert!((volume - 1418.143365).abs() <= 1e-4 * 1418.143365, "{volume} against OCCT's 1418.143365");
+            }
+        }
     }
 
     /// A plate and a part whose cone's edge strays 1.4933e-3 from the cone with a tolerance
