@@ -222,6 +222,17 @@ pub(crate) fn loft_exact_arcs(model: &mut Model, sections: &[Shape], options: &L
     loft_traced(model, sections, options, &[], true, false)
 }
 
+/// [`loft`] with circle arcs exact (as [`loft_exact_arcs`]; a point section, a cone's apex,
+/// with them): as true to its sections as OCCT's loft, whose arcs are approximated to well
+/// within its tolerance, where [`loft`]'s samples of them stray by up to ~1e-6 of their
+/// radius.
+pub fn loft_with_exact_arcs(model: &mut Model, sections: &[Shape], options: &LoftOptions) -> Result<Loft> {
+    if options.solid && sections_out_of_order(model, sections) {
+        return Err(Error::InvalidInput("loft sections on parallel planes out of order: the loft would fold back through itself".into()));
+    }
+    loft_traced(model, sections, options, &[], true, false)
+}
+
 /// [`loft`], a smooth one smooth only between the sections at `breaks` (their indices): a face
 /// per edge and stretch between breaks, meeting the next at the break's edges.
 pub(crate) fn loft_breaking(model: &mut Model, sections: &[Shape], options: &LoftOptions, breaks: &[usize]) -> Result<Shape> {
@@ -1519,7 +1530,7 @@ fn exact_spline(piece: &Piece) -> Option<BSplineCurve> {
 fn exact_rows(sections: &[Section], i: usize) -> Option<Vec<BSplineCurve>> {
     let mut rows = Vec::with_capacity(sections.len());
     for s in sections {
-        let Section::Wire(w) = s else { return None };
+        let Section::Wire(w) = s else { continue };
         let piece = &w.pieces[i];
         if !matches!(piece.curve, Curve::Circle(_)) {
             return None;
@@ -1541,11 +1552,29 @@ fn exact_rows(sections: &[Section], i: usize) -> Option<Vec<BSplineCurve>> {
             None => row,
         });
     }
-    let first = rows.first()?;
+    let like = rows.first()?.clone();
     let alike = |r: &BSplineCurve| {
-        r.degree() == first.degree() && r.multiplicities() == first.multiplicities() && r.knots().len() == first.knots().len() && r.knots().iter().zip(first.knots()).all(|(a, b)| (a - b).abs() <= 1e-12)
+        r.degree() == like.degree() && r.multiplicities() == like.multiplicities() && r.knots().len() == like.knots().len() && r.knots().iter().zip(like.knots()).all(|(a, b)| (a - b).abs() <= 1e-12)
     };
-    rows.iter().all(alike).then_some(rows)
+    if !rows.iter().all(alike) {
+        return None;
+    }
+    // (A point section's row: the arcs' form, every pole at the point.)
+    let mut arcs = rows.into_iter();
+    let out = sections
+        .iter()
+        .map(|s| match s {
+            Section::Wire(_) => arcs.next().expect("a row per wire section"),
+            Section::Point(p, _) => {
+                let row = BSplineCurve::new(vec![*p; like.poles().len()], like.knots().to_vec(), like.multiplicities().to_vec(), like.degree());
+                match like.weights() {
+                    Some(w) => row.with_weights(w.to_vec()),
+                    None => row,
+                }
+            }
+        })
+        .collect();
+    Some(out)
 }
 
 /// The polynomial curve (one Bezier span, of degree one less than the number of points)
@@ -2153,6 +2182,42 @@ mod tests {
         let volume = properties::volume(&model, solid).mass;
         let cone = std::f64::consts::PI * 100.0 * 40.0 / 3.0;
         assert!((volume - cone).abs() < 1e-4 * cone, "volume {volume}");
+    }
+
+    /// With its arcs exact, a loft to a vertex (off the circle's axis) is the oblique cone
+    /// itself: every point of its side on the line from the apex to the circle, and its
+    /// volume the cone's to rounding; through circles, the same faces' rows the circles.
+    #[test]
+    fn with_exact_arcs_a_loft_to_a_vertex_is_the_cone_exactly() {
+        let mut model = Model::new();
+        let base = circle(&mut model, 0.0, 20.0, Direction::Z);
+        let apex = Point::new(5.0, 3.0, 30.0);
+        let tip = make::vertex(&mut model, apex);
+        let options = LoftOptions { solid: true, ..Default::default() };
+        let solid = loft_with_exact_arcs(&mut model, &[base, tip], &options).unwrap().shape;
+        let report = crate::validity::check(&model, solid);
+        assert!(report.is_valid(), "{report:?}");
+        let cone = std::f64::consts::PI * 400.0 * 30.0 / 3.0;
+        let volume = properties::volume(&model, solid).mass;
+        assert!((volume - cone).abs() < 1e-9 * cone, "volume {volume} vs {cone}");
+        let side = model.unique_subshapes(solid, NodeKind::Face).into_iter().find(|&f| !matches!(model.surface(f), Some(Surface::Plane(_)))).expect("the side");
+        let surface = model.surface(side).unwrap().clone();
+        let (u0, u1, v0, v1) = model.face_uv_bounds(side);
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let p = surface.point(u0 + (u1 - u0) * i as f64 / 20.0, v0 + (v1 - v0) * j as f64 / 20.0);
+                let t = p.z / 30.0;
+                let on_axis = Point::new(5.0 * t, 3.0 * t, p.z);
+                assert!(((p - on_axis).length() - 20.0 * (1.0 - t)).abs() < 1e-9, "{p:?} off the cone");
+            }
+        }
+        // (The plain loft samples the arc: near the cone, not on it.)
+        let mut model = Model::new();
+        let base = circle(&mut model, 0.0, 20.0, Direction::Z);
+        let tip = make::vertex(&mut model, apex);
+        let sampled = loft(&mut model, &[base, tip], &options).unwrap().shape;
+        let volume = properties::volume(&model, sampled).mass;
+        assert!((volume - cone).abs() < 1e-5 * cone, "volume {volume} vs {cone}");
     }
 
     /// A C-shaped outline lofted to a larger one, each vertex 3 out from its own: as OCCT

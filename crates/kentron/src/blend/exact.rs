@@ -124,8 +124,28 @@ fn square_to(v: Vector) -> Vector {
 }
 
 /// The cylinder, torus or sphere the B-spline `surface` is over `bounds` (to within `tol`),
-/// its seam away from the middle of the face (at `middle`).
+/// its seam away from the middle of the face (at `middle`). A surface of revolution (a
+/// round along a circular edge, swept as the ball's arc turned about the edge's axis) runs
+/// round the other way, `u` along the edge: it is looked at with its parameters swapped.
 fn exact_surface(surface: &Surface, bounds: (f64, f64, f64, f64), tol: f64) -> Option<Surface> {
+    let found = exact_surface_of(&|u, v| surface.point(u, v), bounds, tol);
+    match (found, surface) {
+        (None, Surface::Revolution(_)) => {
+            let (u0, u1, v0, v1) = bounds;
+            exact_surface_of(&|a, b| surface.point(b, a), (v0, v1, u0, u1), tol)
+        }
+        (found, _) => found,
+    }
+}
+
+fn exact_surface_of(point: &dyn Fn(f64, f64) -> Point, bounds: (f64, f64, f64, f64), tol: f64) -> Option<Surface> {
+    struct Points<'a>(&'a dyn Fn(f64, f64) -> Point);
+    impl Points<'_> {
+        fn point(&self, u: f64, v: f64) -> Point {
+            (self.0)(u, v)
+        }
+    }
+    let surface = Points(point);
     let (u0, u1, v0, v1) = bounds;
     // The arcs across (u) at several places along (v): their centres and radii.
     const ALONG: usize = 9;
@@ -194,7 +214,7 @@ fn exact_surface(surface: &Surface, bounds: (f64, f64, f64, f64), tol: f64) -> O
 /// its pcurves cannot be found on it.
 fn make_exact(model: &mut Model, shape: Shape, face: Shape) -> Option<Undo> {
     let surface = model.surface(face)?.clone();
-    if !matches!(surface, Surface::BSpline(_)) {
+    if !matches!(surface, Surface::BSpline(_) | Surface::Revolution(_)) {
         return None;
     }
     let tolerance = model.tolerance(face);
@@ -208,7 +228,16 @@ fn make_exact(model: &mut Model, shape: Shape, face: Shape) -> Option<Undo> {
     // Its pcurves on the exact surface: each edge's curve, near where the face is (the seam
     // away from it), the edge used once.
     let coedges: Vec<CoEdgeId> = model.unique_subshapes(face, NodeKind::CoEdge).into_iter().filter_map(|c| CoEdgeId::try_from(c.node).ok()).collect();
-    let mut edges_seen = HashSet::new();
+    // (An edge used twice is a seam: a round all the way round a circular edge. Its two uses
+    // are put each side of the exact surface's seam, as their sides of the face say.)
+    let mut uses = std::collections::HashMap::new();
+    for &c in &coedges {
+        *uses.entry(model[c].edge).or_insert(0usize) += 1;
+    }
+    if uses.values().any(|&n| n > 2) {
+        return None;
+    }
+    let middle_uv = crate::math::Point2::new(0.5 * (bounds.0 + bounds.1), 0.5 * (bounds.2 + bounds.3));
     let mut new_pcurves = Vec::with_capacity(coedges.len());
     let mut old_pcurves = Vec::with_capacity(coedges.len());
     let mut raise = Vec::new();
@@ -216,18 +245,25 @@ fn make_exact(model: &mut Model, shape: Shape, face: Shape) -> Option<Undo> {
     let (mu, mv) = exact.parameters(surface.point(0.5 * (bounds.0 + bounds.1), 0.5 * (bounds.2 + bounds.3)))?;
     for &c in &coedges {
         let edge = model[c].edge;
-        if !edges_seen.insert(edge) {
-            return None;
-        }
         let (curve, first, last) = model.edge_curve(Shape::from(edge))?;
         let pcurve = match project::analytic_pcurve(&curve, &exact) {
             Some(p) => p,
             None => Curve2::BSpline(project::pcurve_on_range_within(&curve, &exact, first, last, &[1e-9, 1e-7, 1e-5])?),
         };
-        // (Each in the periods about the face's middle.)
+        // (Each in the periods about the face's middle; a seam's use on its side of the face:
+        // by a point just inside the face from its middle, on the rolled surface.)
         let mid = pcurve.point(0.5 * (first + last));
         let shift = |period: Option<f64>, target: f64, at: f64| period.map_or(0.0, |p| ((target - at) / p).round() * p);
-        let (du, dv) = (shift(periods[0], mu, mid.x), shift(periods[1], mv, mid.y));
+        let (mut tu, mut tv) = (mu, mv);
+        if uses[&edge] == 2 {
+            let (old, a, b) = model.effective_pcurve(c)?;
+            let at = old.point(0.5 * (a + b));
+            let inside = at + (middle_uv - at) * 1e-3;
+            let (su, sv) = exact.parameters(surface.point(inside.x, inside.y))?;
+            tu = su + shift(periods[0], mu, su);
+            tv = sv + shift(periods[1], mv, sv);
+        }
+        let (du, dv) = (shift(periods[0], tu, mid.x), shift(periods[1], tv, mid.y));
         let pcurve = if du != 0.0 || dv != 0.0 { pcurve.transformed(&Transform2::translation(Vector2::new(du, dv))) } else { pcurve };
         // (On the edge, at the edge's own parameters: within its tolerance, or a little more,
         // the tolerance raised to it, as OCCT's same-parameter fixing does.)

@@ -954,7 +954,10 @@ fn replace_surfaces(
             let p = new_points[r];
             let off = around[r].iter().map(|&(f, uv)| p.distance(foot_on(&faces[f].offset, p, uv, faces[f].nappe).1)).fold(0.0, f64::max);
             strained |= off > 1e-5 * scale.max(1.0);
-            new_vertices[r] = Some(model.add_vertex(p, tolerance.max(off * (1.0 + 1e-6))));
+            // (Tolerances as found, as OCCT's: no wider than how far the vertex is from its
+            // faces (and below, its edges' ends), so that exact faces meeting exactly keep
+            // OCCT's least one; `tolerance` stays the bound points are matched within.)
+            new_vertices[r] = Some(model.add_vertex(p, crate::tolerance::LINEAR.max(off * (1.0 + 1e-6))));
         }
         new_vertices[v] = new_vertices[r];
     }
@@ -973,13 +976,29 @@ fn replace_surfaces(
         // (Each new face and edge from the one it replaces, for the history.)
         crate::boolean::record(model.uid(), edge.shape.node, new_edges[new_edges.len() - 1].0.into());
     }
+    // (Each vertex's tolerance covering its edges': their own, and how far their ends lie
+    // from it.)
+    for (id, pcurves) in &new_edges {
+        if pcurves.is_empty() {
+            continue;
+        }
+        let edge_tolerance = model.tolerance(Shape::from(*id));
+        let (start, end) = model.edge_vertices(Shape::from(*id));
+        let ends = model.edge_curve(Shape::from(*id)).map(|(c, a, b)| (c.point(a), c.point(b)));
+        for (v, at) in [(start, ends.map(|e| e.0)), (end, ends.map(|e| e.1))] {
+            let need = edge_tolerance.max(at.map_or(0.0, |p| model.point(v).distance(p) * (1.0 + 1e-6)));
+            if need > model.tolerance(v) {
+                model.set_vertex_tolerance(VertexId::try_from(v.node).expect("a vertex"), need)?;
+            }
+        }
+    }
     // The faces, wired as before.
     let mut use_index: HashMap<usize, usize> = HashMap::new();
     let mut new_faces: Vec<Shape> = Vec::with_capacity(faces.len());
     for (fi, face) in faces.iter().enumerate() {
         let new = model.new_empty(NodeKind::Face);
         crate::boolean::record(model.uid(), face.shape.node, new.node);
-        model.set_face_surface(new, face.offset.clone(), tolerance)?;
+        model.set_face_surface(new, face.offset.clone(), crate::tolerance::LINEAR)?;
         let forward = Shape { orientation: Orientation::Forward, ..face.shape };
         for wire in model.children(forward).collect::<Vec<_>>() {
             let mut coedges = Vec::new();
@@ -1657,7 +1676,11 @@ fn trace_edge(
     if first >= last {
         return Err(Error::InvalidInput("an offset edge turned round (the offset is too large)".into()));
     }
-    model.set_edge_curve(id.into(), curve3, tolerance)?;
+    // (An exact edge (a line, a conic) as OCCT's: its tolerance how far its pcurves lie from
+    // it, at the least one; a fitted one's the fit's.)
+    let exact = !matches!(curve3, Curve::BSpline(_));
+    let keep = if exact { crate::tolerance::LINEAR.min(tolerance) } else { tolerance };
+    model.set_edge_curve(id.into(), curve3, keep)?;
     model.set_edge_range(id.into(), first, last)?;
     let pcurves: Vec<(Curve2, f64, f64)> = uvs
         .into_iter()
@@ -1681,14 +1704,15 @@ fn trace_edge(
         .zip(&pcurves)
         .flat_map(|(u, (pcurve, a, b))| {
             let surface = &faces[u.face].offset;
-            (0..=8).map(move |k| {
-                let t = a + (b - a) * k as f64 / 8.0;
+            let samples = if exact { 64 } else { 8 };
+            (0..=samples).map(move |k| {
+                let t = a + (b - a) * k as f64 / samples as f64;
                 let uv = pcurve.point(t);
                 surface.point(uv.x, uv.y).distance(curve3.point(t))
             })
         })
         .fold(0.0, f64::max);
-    if gap > tolerance {
+    if gap > keep {
         model.set_edge_tolerance(id, gap * (1.0 + 1e-6))?;
     }
     Ok((id, pcurves))

@@ -610,6 +610,27 @@ mod tests {
 
     /// A drafted box recorded: each of its faces makes one face of the result, the drafted
     /// side the leaning one.
+    /// Planes drafted meet exactly in lines: their edges and vertices keep the least
+    /// tolerance, as OCCT's do, not one grown with the part's size (which widens its
+    /// bounding box by as much).
+    #[test]
+    fn drafted_planes_keep_the_least_tolerance() {
+        let mut model = Model::new();
+        let b = Cuboid::new(200.0, 100.0, 100.0).build(&mut model).unwrap();
+        let bottom = Plane::new(Point::ORIGIN, Direction::Z);
+        let faces: Vec<DraftedFace> = [face_at_x(&model, b, 0.0), face_at_x(&model, b, 200.0), face_at_y(&model, b, 0.0), face_at_y(&model, b, 100.0)]
+            .into_iter()
+            .map(|face| DraftedFace { face, angle: 5f64.to_radians(), neutral: bottom })
+            .collect();
+        let drafted = draft(&mut model, b, Direction::Z, &faces).unwrap();
+        valid(&model, drafted);
+        for kind in [NodeKind::Vertex, NodeKind::Edge, NodeKind::Face] {
+            for s in model.unique_subshapes(drafted, kind) {
+                assert!(model.tolerance(s) <= crate::tolerance::LINEAR * (1.0 + 1e-9), "{kind:?} tolerance {}", model.tolerance(s));
+            }
+        }
+    }
+
     #[test]
     fn drafts_record_their_faces() {
         let mut model = Model::new();

@@ -844,6 +844,14 @@ pub(crate) enum SweptSurface {
 }
 
 /// The surface `curve` sweeps turned about `axis`, parametrized as described at [`SweptSurface`].
+/// A trimmed line or circle's basis (the same parameters); any other curve as it is.
+fn untrimmed(curve: &Curve) -> &Curve {
+    match curve {
+        Curve::Trimmed(t) if matches!(t.basis(), Curve::Line(_) | Curve::Circle(_)) => t.basis(),
+        other => other,
+    }
+}
+
 /// With `occt_frames`, a cylinder is placed as OCCT's revolution places it (see
 /// [`revolve_as_occt`]).
 pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64, occt_frames: bool) -> SweptSurface {
@@ -868,7 +876,7 @@ pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64, o
         v0: 0.0,
         sigma: 1.0,
     };
-    match curve {
+    match untrimmed(curve) {
         Curve::Line(line) => {
             let d = Vector::from(line.direction);
             let (foot, radial) = radial(line.origin);
@@ -1339,7 +1347,9 @@ impl Extruder<'_> {
         };
         // The surface and, in its (u, v), the origin of the edge's pcurve `(t + u0, 0)` and
         // the offset `(du, dv)` of the end copy; the paths run from `(t + u0, 0)` to there.
-        let (surface, u0, du, dv) = match &curve {
+        // (A trimmed line or circle (an arc read from a file) is its basis, at the same
+        // parameters: a plane or a cylinder, as OCCT's prism makes.)
+        let (surface, u0, du, dv) = match untrimmed(&curve) {
             Curve::Line(l) => {
                 let x = Vector::from(l.direction);
                 let across = self.v - x * self.v.dot(x);
@@ -2393,6 +2403,28 @@ mod tests {
         let circle = make::edge_from_curve(model, Curve::Circle(Circle::new(Frame::new(Point::ORIGIN, Direction::Z, Direction::X), radius))).unwrap();
         let wire = make::wire(model, &[circle]).unwrap();
         make::planar_face(model, wire).unwrap()
+    }
+
+    /// An arc read from a file is often a trimmed circle: extruded, still a cylinder (and
+    /// revolved about a line across it, a torus's piece, not a swept B-spline), as OCCT's.
+    #[test]
+    fn a_trimmed_arc_extrudes_to_a_cylinder() {
+        use crate::geometry::curve::{Circle, TrimmedCurve};
+        use crate::math::Frame;
+        let mut model = Model::new();
+        let circle = Curve::Circle(Circle::new(Frame::new(Point::ORIGIN, Direction::Z, Direction::X), 10.0));
+        let arc = make::edge_from_curve(&mut model, Curve::Trimmed(TrimmedCurve::new(circle, -PI / 3.0, PI / 3.0))).unwrap();
+        let chord = make::edge_between(&mut model, Point::new(5.0, 75f64.sqrt(), 0.0), Point::new(5.0, -(75f64.sqrt()), 0.0)).unwrap();
+        let wire = make::wire_within(&mut model, &[arc, chord], 1e-9).unwrap();
+        let face = make::planar_face(&mut model, wire).unwrap();
+        let solid = extrude_as_occt(&mut model, face, Vector::new(0.0, 0.0, 4.0)).unwrap().shape;
+        assert!(validity::check(&model, solid).is_valid());
+        let cylinders = model.unique_subshapes(solid, NodeKind::Face).into_iter().filter(|&f| matches!(model.surface(f), Some(Surface::Cylinder(_)))).count();
+        assert_eq!(cylinders, 1);
+        // (The segment's area: r²(θ − sin θ)/2, θ = 2π/3.)
+        let segment = 100.0 * (2.0 * PI / 3.0 - (2.0 * PI / 3.0).sin()) / 2.0;
+        let volume = crate::properties::volume(&model, solid).mass;
+        assert!((volume - 4.0 * segment).abs() < 1e-9 * volume, "{volume}");
     }
 
     #[test]

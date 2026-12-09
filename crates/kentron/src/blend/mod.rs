@@ -5152,6 +5152,43 @@ mod tests {
     use crate::primitives::Cuboid;
     use crate::{properties, validity};
 
+    /// A round all the way round a cylinder's end (its edge a whole circle, the round's face
+    /// closed on itself by a seam) is a torus, as OCCT's is: the face swept round the axis
+    /// made exact, its seam's two uses each side of the torus's seam. Big rounds too, which
+    /// take the whole flat end (r ≥ the cylinder's radius), still tori.
+    #[test]
+    fn a_round_right_round_a_cylinders_end_is_a_torus() {
+        for radius in [30.0, 39.0, 45.0] {
+            let mut model = Model::new();
+            let cylinder = crate::primitives::Cylinder::new(50.0, 80.0).build(&mut model).unwrap();
+            let ends: Vec<Shape> = model
+                .unique_subshapes(cylinder, NodeKind::Edge)
+                .into_iter()
+                .filter(|&e| matches!(model.edge_curve(e), Some((Curve::Circle(_), _, _))))
+                .collect();
+            assert_eq!(ends.len(), 2);
+            let rounded = fillet(&mut model, cylinder, &ends, radius).unwrap();
+            let report = validity::check(&model, rounded);
+            assert!(report.is_valid(), "{radius}: {report:?}");
+            let tori = model.unique_subshapes(rounded, NodeKind::Face).into_iter().filter(|&f| matches!(model.surface(f), Some(Surface::Torus(_)))).count();
+            assert_eq!(tori, 2, "{radius}: the rounds not tori");
+            // (Pappus: the cylinder less, at each end, the corner square's r² less the quarter
+            // disc's, of area r²(1 − π/4), its centroid r(10 − 3π)/(12 − 3π) in from the wall,
+            // turned round the axis.)
+            let r = radius;
+            let expected_cut = |r: f64| {
+                let a = r * r * (1.0 - PI / 4.0);
+                let inset = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+                2.0 * PI * (50.0 - inset) * a
+            };
+            if r < 40.0 {
+                let expected = PI * 2500.0 * 80.0 - 2.0 * expected_cut(r);
+                let volume = properties::volume(&model, rounded).mass;
+                assert!((volume - expected).abs() < 1e-6 * expected, "{radius}: volume {volume} vs {expected}");
+            }
+        }
+    }
+
     /// A box's edge blended by a given quartic section, curvature-continuous with both faces
     /// (its first three poles on the top, its last three on the end): the corner between the
     /// quartic and the edge, 9/10 of area in each section by Green's theorem, taken off along

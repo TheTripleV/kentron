@@ -733,7 +733,7 @@ fn make_loft(sections: Vec<Handle>, solid: bool, ruled: bool, spacing: &str, mat
         "as_given" => loft::Matching::AsGiven,
         other => return Err(PyValueError::new_err(format!("unknown loft matching {other}"))),
     };
-    with_model(|m| loft::loft(m, &sections, &loft::LoftOptions { solid, ruled, matching, spacing, exact_splines: exact }).map(|l| l.shape)).map(handle)
+    with_model(|m| loft::loft_with_exact_arcs(m, &sections, &loft::LoftOptions { solid, ruled, matching, spacing, exact_splines: exact }).map(|l| l.shape)).map(handle)
 }
 
 /// [`make_loft`], with its history: each section edge and vertex (by node) with what it
