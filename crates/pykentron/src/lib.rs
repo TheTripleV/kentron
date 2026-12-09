@@ -627,7 +627,7 @@ fn face_normal(m: &Model, face: Shape) -> Vector {
 #[allow(clippy::type_complexity)]
 fn extrude_recorded(profile: Handle, v: Xyz) -> PyResult<(Handle, Vec<(Handle, Vec<Handle>)>, Vec<(Handle, Handle, Handle)>, Vec<(Handle, Handle)>)> {
     with_model(|m| {
-        let swept = sweep::extrude(m, profile.shape, vector(v))?;
+        let swept = sweep::extrude_as_occt(m, profile.shape, vector(v))?;
         let generated = swept.history().iter().map(|(n, s)| (handle(Shape::from(*n)), s.iter().map(|&x| handle(x)).collect())).collect();
         let ends = swept.ends().iter().map(|&(n, a, b)| (handle(Shape::from(n)), handle(a), handle(b))).collect();
         let copies = swept.copies().iter().map(|&(n, c)| (handle(Shape::from(n)), handle(c))).collect();
@@ -639,7 +639,7 @@ fn extrude_recorded(profile: Handle, v: Xyz) -> PyResult<(Handle, Vec<(Handle, V
 #[pyfunction]
 fn extrude(profile: Handle, v: Xyz) -> PyResult<Handle> {
     with_model(|m| {
-        let swept = sweep::extrude(m, profile.shape, vector(v))?;
+        let swept = sweep::extrude_as_occt(m, profile.shape, vector(v))?;
         sides_first(m, &swept, profile.shape)
     })
     .map(handle)
@@ -692,7 +692,7 @@ fn sides_first(m: &mut Model, swept: &sweep::Sweep, profile: Shape) -> kentron::
 #[pyfunction]
 fn revolve(profile: Handle, origin: Xyz, axis: Xyz, angle: f64) -> PyResult<Handle> {
     let axis = Axis::new(point(origin), direction(axis)?);
-    with_model(|m| sweep::revolve(m, profile.shape, axis, angle.to_radians()).map(|s| s.shape)).map(handle)
+    with_model(|m| sweep::revolve_as_occt(m, profile.shape, axis, angle.to_radians()).map(|s| s.shape)).map(handle)
 }
 
 /// [`revolve`], with its history: each profile sub-shape (by node) with what it swept, each
@@ -703,7 +703,7 @@ fn revolve(profile: Handle, origin: Xyz, axis: Xyz, angle: f64) -> PyResult<Hand
 fn revolve_recorded(profile: Handle, origin: Xyz, axis: Xyz, angle: f64) -> PyResult<(Handle, Vec<(Handle, Vec<Handle>)>, Vec<(Handle, Handle, Handle)>, Vec<(Handle, Handle)>)> {
     let axis = Axis::new(point(origin), direction(axis)?);
     with_model(|m| {
-        let swept = sweep::revolve(m, profile.shape, axis, angle.to_radians())?;
+        let swept = sweep::revolve_as_occt(m, profile.shape, axis, angle.to_radians())?;
         let generated = swept.history().iter().map(|(n, s)| (handle(Shape::from(*n)), s.iter().map(|&x| handle(x)).collect())).collect();
         let ends = swept.ends().iter().map(|&(n, a, b)| (handle(Shape::from(n)), handle(a), handle(b))).collect();
         let copies = swept.copies().iter().map(|&(n, c)| (handle(Shape::from(n)), handle(c))).collect();

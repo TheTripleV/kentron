@@ -100,13 +100,26 @@ impl Sweep {
 /// supported yet.
 #[doc(alias = "BRepPrimAPI_MakePrism")]
 pub fn extrude(model: &mut Model, profile: Shape, v: Vector) -> Result<Sweep> {
+    extrude_with(model, profile, v, false)
+}
+
+/// [`extrude`] with the faces' surfaces placed as OCCT's prism places them: a circle swept
+/// along its axis sweeps a cylinder whose axis runs against the vector, `u` the circle's
+/// parameter (left-handed where the circle faces along the vector). The same solid as
+/// [`extrude`]'s; what differs is only how its surfaces are described, which programs
+/// moving between the two kernels may read (a cylinder's axis direction).
+pub fn extrude_as_occt(model: &mut Model, profile: Shape, v: Vector) -> Result<Sweep> {
+    extrude_with(model, profile, v, true)
+}
+
+fn extrude_with(model: &mut Model, profile: Shape, v: Vector, occt_frames: bool) -> Result<Sweep> {
     if !(v.length() > tolerance::LINEAR) || !v.length().is_finite() {
         return Err(Error::InvalidInput(format!("extrusion vector must be non-zero, got {v:?}")));
     }
     if profile.placement != Transform::IDENTITY {
         // Sweep the shape where it is defined, then place the result like the profile.
         let local = v.transformed(&profile.placement.inverse());
-        let sweep = extrude(model, Shape { placement: Transform::IDENTITY, ..profile }, local)?;
+        let sweep = extrude_with(model, Shape { placement: Transform::IDENTITY, ..profile }, local, occt_frames)?;
         return Ok(sweep.moved(&profile.placement));
     }
     if let Some(fault) = profile_fault(model, profile) {
@@ -115,6 +128,7 @@ pub fn extrude(model: &mut Model, profile: Shape, v: Vector) -> Result<Sweep> {
     let mut x = Extruder {
         model,
         v,
+        occt_frames,
         translation: Transform::translation(v),
         vertex_paths: HashMap::new(),
         end_vertices: HashMap::new(),
@@ -544,6 +558,18 @@ fn placing(model: &Model, profile: Shape, spine: Shape, pieces: &[pipe::SpinePie
 /// compsolid (a solid for each face, sharing the faces their common edges sweep), a
 /// compound a compound of its parts' sweeps.
 pub fn revolve(model: &mut Model, profile: Shape, axis: Axis, angle: f64) -> Result<Sweep> {
+    revolve_with(model, profile, axis, angle, false)
+}
+
+/// [`revolve`] with the faces' surfaces placed as OCCT's revolution places them: a line
+/// parallel to the axis sweeps a cylinder whose axis runs along the line, `v` the line's
+/// parameter and `u` the angle turned (left-handed where the line runs against the axis).
+/// The same solid as [`revolve`]'s, its surfaces described as OCCT describes them.
+pub fn revolve_as_occt(model: &mut Model, profile: Shape, axis: Axis, angle: f64) -> Result<Sweep> {
+    revolve_with(model, profile, axis, angle, true)
+}
+
+fn revolve_with(model: &mut Model, profile: Shape, axis: Axis, angle: f64, occt_frames: bool) -> Result<Sweep> {
     if !(angle.is_finite() && angle != 0.0 && angle.abs() <= TAU + tolerance::PARAMETRIC) {
         return Err(Error::InvalidInput(format!("revolution angle must be non-zero and at most 2π in size, got {angle}")));
     }
@@ -552,7 +578,7 @@ pub fn revolve(model: &mut Model, profile: Shape, axis: Axis, angle: f64) -> Res
     if profile.placement != Transform::IDENTITY {
         // Sweep the shape where it is defined, then place the result like the profile.
         let local = axis.transformed(&profile.placement.inverse());
-        let sweep = revolve(model, Shape { placement: Transform::IDENTITY, ..profile }, local, angle)?;
+        let sweep = revolve_with(model, Shape { placement: Transform::IDENTITY, ..profile }, local, angle, occt_frames)?;
         return Ok(sweep.moved(&profile.placement));
     }
     if let Some(fault) = profile_fault(model, profile) {
@@ -571,7 +597,7 @@ pub fn revolve(model: &mut Model, profile: Shape, axis: Axis, angle: f64) -> Res
         let mut turned = Vec::with_capacity(2);
         for half in halves {
             for face in model.unique_subshapes(half, NodeKind::Face) {
-                turned.push(revolve(model, face, axis, angle)?.shape);
+                turned.push(revolve_with(model, face, axis, angle, occt_frames)?.shape);
             }
         }
         let Some((&first, rest)) = turned.split_first() else {
@@ -588,11 +614,12 @@ pub fn revolve(model: &mut Model, profile: Shape, axis: Axis, angle: f64) -> Res
     // not be a valid face).
     if profile.kind() == NodeKind::Wire {
         if let Some(split) = split_at_axis(model, profile, axis)? {
-            return revolve(model, split, axis, angle);
+            return revolve_with(model, split, axis, angle, occt_frames);
         }
     }
     let mut r = Revolver {
         model,
+        occt_frames,
         axis,
         angle,
         full: angle >= TAU - tolerance::PARAMETRIC,
@@ -791,6 +818,8 @@ fn split_at_axis(model: &mut Model, wire: Shape, axis: Axis) -> Result<Option<Sh
 /// rotated copies at the end of a partial revolution.
 struct Revolver<'m> {
     model: &'m mut Model,
+    /// Surfaces placed as OCCT's revolution places them (see [`revolve_as_occt`]).
+    occt_frames: bool,
     axis: Axis,
     angle: f64,
     full: bool,
@@ -815,7 +844,9 @@ pub(crate) enum SweptSurface {
 }
 
 /// The surface `curve` sweeps turned about `axis`, parametrized as described at [`SweptSurface`].
-pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64) -> SweptSurface {
+/// With `occt_frames`, a cylinder is placed as OCCT's revolution places it (see
+/// [`revolve_as_occt`]).
+pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64, occt_frames: bool) -> SweptSurface {
     let radial = |p: Point| {
         let z = Vector::from(axis.direction);
         let foot = axis.origin + z * (p - axis.origin).dot(z);
@@ -844,8 +875,17 @@ pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64) -
             if d.cross(z).length() <= ANGULAR {
                 // Parallel to the axis: a cylinder, with v the height above `foot`.
                 let Some(x) = Direction::try_from_vector(radial) else { return general() };
-                let cylinder = Cylinder::new(Frame::new(foot, axis.direction, x), radial.length());
-                return SweptSurface::Ruled { surface: Surface::Cylinder(cylinder), v0: 0.0, sigma: d.dot(z) };
+                // With `occt_frames`, as OCCT's revolution: the axis along the line (`v` its
+                // parameter), `u` still the angle turned (left-handed where the line runs
+                // against the axis).
+                let mut frame = Frame::new(foot, axis.direction, x);
+                let mut sigma = d.dot(z);
+                if occt_frames && sigma < 0.0 {
+                    frame.flip_z();
+                    sigma = -sigma;
+                }
+                let cylinder = Cylinder::new(frame, radial.length());
+                return SweptSurface::Ruled { surface: Surface::Cylinder(cylinder), v0: 0.0, sigma };
             }
             if d.dot(z).abs() <= ANGULAR {
                 return SweptSurface::Planar(Surface::Plane(Plane::from_frame(Frame::from_z(foot, axis.direction))));
@@ -905,8 +945,20 @@ pub(crate) fn turned_surface(axis: Axis, curve: &Curve, first: f64, last: f64) -
                 // (A horn torus, its centre as far from the axis as its radius, made a
                 // hair short of it by rounding as a corner's frame turned off the
                 // coordinate axes leaves it: a horn torus still.)
+                // With `occt_frames`, as OCCT's revolution: the axis turned so that `v` runs with
+                // the circle's parameter (left-handed where that is against the axis), from
+                // [0, 2π).
+                let (mut frame, mut v0, mut sigma) = (frame, phase, sigma);
+                if occt_frames {
+                    if sigma < 0.0 {
+                        frame.flip_z();
+                        v0 = -v0;
+                        sigma = 1.0;
+                    }
+                    v0 = v0.rem_euclid(TAU);
+                }
                 let torus = Torus::new(frame, center_radial.length().max(circle.radius()), circle.radius());
-                SweptSurface::Ruled { surface: Surface::Torus(torus), v0: phase, sigma }
+                SweptSurface::Ruled { surface: Surface::Torus(torus), v0, sigma }
             } else {
                 general()
             }
@@ -1021,7 +1073,7 @@ impl Revolver<'_> {
 
     /// The surface swept by `curve`, parametrized as described at [`SweptSurface`].
     fn swept_surface(&self, curve: &Curve, first: f64, last: f64) -> SweptSurface {
-        turned_surface(self.axis, curve, first, last)
+        turned_surface(self.axis, curve, first, last, self.occt_frames)
     }
 
     /// The face swept by an edge, with the orientation that makes its normal the sweep's
@@ -1185,6 +1237,8 @@ impl Revolver<'_> {
 struct Extruder<'m> {
     model: &'m mut Model,
     v: Vector,
+    /// Surfaces placed as OCCT's prism places them (see [`extrude_as_occt`]).
+    occt_frames: bool,
     translation: Transform,
     vertex_paths: HashMap<VertexId, EdgeId>,
     end_vertices: HashMap<VertexId, VertexId>,
@@ -1296,8 +1350,15 @@ impl Extruder<'_> {
                 (Surface::Plane(plane), 0.0, self.v.dot(x), self.v.dot(Vector::from(y)))
             }
             Curve::Circle(c) if Vector::from(c.frame().z()).cross(self.v).length() <= ANGULAR * len.max(1.0) => {
-                let height = self.v.dot(Vector::from(c.frame().z()));
-                (Surface::Cylinder(Cylinder::new(*c.frame(), c.radius())), 0.0, 0.0, height)
+                // The circle's frame, `u` its parameter. As OCCT's prism (BRepSweep_Translation),
+                // with `occt_frames`: the axis turned against the vector, so `v` runs from 0 back
+                // to minus the length (a left-handed frame where the circle faces along it).
+                let mut frame = *c.frame();
+                if self.occt_frames && Vector::from(frame.z()).dot(self.v) > 0.0 {
+                    frame.flip_z();
+                }
+                let height = self.v.dot(Vector::from(frame.z()));
+                (Surface::Cylinder(Cylinder::new(frame, c.radius())), 0.0, 0.0, height)
             }
             // Any other curve sweeps a surface of linear extrusion: u the curve's parameter,
             // v the distance along the vector.
@@ -2311,5 +2372,72 @@ mod tests {
             let v = properties::volume(&model, result.unwrap().shape).mass;
             assert!((v - expected).abs() < 1e-9 * expected, "{x0} {angle}: {v} against {expected}");
         }
+    }
+
+    /// The round faces' surfaces (cylinders and tori) of a solid: (main axis, right-handed).
+    fn round_frames(model: &Model, solid: Shape) -> Vec<(Direction, bool)> {
+        model
+            .unique_subshapes(solid, NodeKind::Face)
+            .into_iter()
+            .filter_map(|f| match model.surface(f) {
+                Some(Surface::Cylinder(c)) => Some((c.frame().z(), c.frame().is_right_handed())),
+                Some(Surface::Torus(t)) => Some((t.frame().z(), t.frame().is_right_handed())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn disc_facing_z(model: &mut Model, radius: f64) -> Shape {
+        use crate::geometry::curve::Circle;
+        use crate::math::Frame;
+        let circle = make::edge_from_curve(model, Curve::Circle(Circle::new(Frame::new(Point::ORIGIN, Direction::Z, Direction::X), radius))).unwrap();
+        let wire = make::wire(model, &[circle]).unwrap();
+        make::planar_face(model, wire).unwrap()
+    }
+
+    #[test]
+    fn extruded_as_occt_a_circle_sweeps_a_cylinder_with_its_axis_against_the_vector() {
+        // OCCT's prism of a disc facing +z along +z: the cylinder's axis is -z, its frame
+        // left-handed (u still the circle's parameter); extrude keeps the circle's frame.
+        let mut model = Model::new();
+        let disc = disc_facing_z(&mut model, 5.0);
+        let occt = extrude_as_occt(&mut model, disc, Vector::new(0.0, 0.0, 10.0)).unwrap().shape;
+        let own = extrude(&mut model, disc, Vector::new(0.0, 0.0, 10.0)).unwrap().shape;
+        assert!(validity::check(&model, occt).is_valid());
+        assert_eq!(round_frames(&model, occt), vec![(-Direction::Z, false)]);
+        assert_eq!(round_frames(&model, own), vec![(Direction::Z, true)]);
+        let (a, b) = (properties::volume(&model, occt).mass, properties::volume(&model, own).mass);
+        assert!((a - 250.0 * PI).abs() < 1e-9 * a && (a - b).abs() < 1e-9 * a, "{a} {b}");
+        // Along -z the axis is already against the vector: the circle's frame as it is.
+        let down = extrude_as_occt(&mut model, disc, Vector::new(0.0, 0.0, -10.0)).unwrap().shape;
+        assert_eq!(round_frames(&model, down), vec![(Direction::Z, true)]);
+    }
+
+    #[test]
+    fn revolved_as_occt_lines_sweep_cylinders_along_themselves_and_circles_tori_running_with_them() {
+        let mut model = Model::new();
+        // The ring between radii 5 and 8: its outer side (x = 8) runs up, its inner (x = 5) down.
+        let ring = polygon(&mut model, &[(5.0, 0.0), (8.0, 0.0), (8.0, 10.0), (5.0, 10.0)]);
+        let occt = revolve_as_occt(&mut model, ring, Axis::new(Point::ORIGIN, Direction::Z), TAU).unwrap().shape;
+        assert!(validity::check(&model, occt).is_valid());
+        let mut frames = round_frames(&model, occt);
+        frames.sort_by(|a, b| a.0.z().total_cmp(&b.0.z()));
+        assert_eq!(frames, vec![(-Direction::Z, false), (Direction::Z, true)]);
+        let v = properties::volume(&model, occt).mass;
+        assert!((v - PI * (64.0 - 25.0) * 10.0).abs() < 1e-9 * v, "{v}");
+        let own = revolve(&mut model, ring, Axis::new(Point::ORIGIN, Direction::Z), TAU).unwrap().shape;
+        assert!(round_frames(&model, own).iter().all(|f| *f == (Direction::Z, true)));
+        // A circle facing +y at (10, 0, 0), turned about +z: the torus's axis y × x = -z, so
+        // that v runs with the circle's parameter.
+        use crate::geometry::curve::Circle;
+        use crate::math::Frame;
+        let circle = make::edge_from_curve(&mut model, Curve::Circle(Circle::new(Frame::new(Point::new(10.0, 0.0, 0.0), Direction::Y, Direction::X), 2.0))).unwrap();
+        let wire = make::wire(&mut model, &[circle]).unwrap();
+        let disc = make::planar_face(&mut model, wire).unwrap();
+        let torus = revolve_as_occt(&mut model, disc, Axis::new(Point::ORIGIN, Direction::Z), TAU).unwrap().shape;
+        assert!(validity::check(&model, torus).is_valid());
+        assert_eq!(round_frames(&model, torus), vec![(-Direction::Z, false)]);
+        let v = properties::volume(&model, torus).mass;
+        assert!((v - 2.0 * PI * PI * 10.0 * 4.0).abs() < 1e-7 * v, "{v}");
     }
 }

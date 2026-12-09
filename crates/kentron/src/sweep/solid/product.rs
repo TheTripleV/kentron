@@ -1511,7 +1511,7 @@ impl<'m> Builder<'m> {
                     Point2::new(q.x + angle * t, q.y)
                 }), uses)
             }
-            Steady::Turn { axis, angle } => match crate::sweep::turned_surface(axis, &curve, a, b) {
+            Steady::Turn { axis, angle } => match crate::sweep::turned_surface(axis, &curve, a, b, false) {
                 // The elementary surface the curve turns into where it is one (a cylinder,
                 // cone, sphere or torus about the axis), else its surface of revolution (an
                 // unbounded curve, as a line, trimmed to the edge): u the angle turned from
