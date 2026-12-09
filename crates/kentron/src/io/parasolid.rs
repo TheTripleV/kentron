@@ -699,7 +699,7 @@ impl<'a> Reader<'a> {
             SurfaceKind::Offset { basis_surface, offset } => {
                 // Offset along the basis' normal "taking into account the surface sense".
                 let sign = if sense_positive(self.surface_def(*basis_surface)?.sense) { 1.0 } else { -1.0 };
-                let basis = self.surface(*basis_surface)?;
+                let basis = smooth_joins(self.surface(*basis_surface)?);
                 Surface::Offset(OffsetSurface::new(basis, sign * offset * SCALE))
             }
             SurfaceKind::BlendedEdge { spine_curve, ranges, .. } => {
@@ -1264,6 +1264,54 @@ fn curve_kind(c: &Curve) -> &'static str {
 
 /// A Parasolid NURBS curve's B-spline (its periodic ones stored in full, with their
 /// imaginary knots: the plain B-spline over the stored range is the same curve).
+/// An offset's basis surface without the joins of its B-splines (knots as many times as
+/// their degree, where it is only C0 by its parameters) that it is smooth across: those
+/// knots lowered to one fewer where that moves it by at most 1e-9 mm. (OpenCascade makes no
+/// offset of a basis not C1, and only lowers them itself to 1e-7 mm, and placed elsewhere,
+/// its rounding in the poles, not at all.)
+fn smooth_joins(surface: Surface) -> Surface {
+    const MOVE: f64 = 1e-9;
+    fn curve(mut c: BSplineCurve) -> BSplineCurve {
+        let p = c.degree();
+        let mut i = 1;
+        while i + 1 < c.knots().len() {
+            let m = c.multiplicities()[i];
+            if m >= p && p >= 2 && c.remove_knot(i, p - 1, MOVE) {
+                continue;
+            }
+            i += 1;
+        }
+        c
+    }
+    match surface {
+        Surface::Extrusion(e) => match e.basis() {
+            Curve::BSpline(b) if b.multiplicities().iter().skip(1).rev().skip(1).any(|&m| m >= b.degree()) => {
+                Surface::Extrusion(ExtrusionSurface::new(Curve::BSpline(curve(b.clone())), e.direction()))
+            }
+            _ => Surface::Extrusion(e),
+        },
+        Surface::BSpline(mut b) => {
+            let (pu, pv) = (b.u_degree(), b.v_degree());
+            let mut i = 1;
+            while i + 1 < b.u_knots().len() {
+                if b.u_multiplicities()[i] >= pu && pu >= 2 && b.remove_u_knot(i, pu - 1, MOVE) {
+                    continue;
+                }
+                i += 1;
+            }
+            let mut i = 1;
+            while i + 1 < b.v_knots().len() {
+                if b.v_multiplicities()[i] >= pv && pv >= 2 && b.remove_v_knot(i, pv - 1, MOVE) {
+                    continue;
+                }
+                i += 1;
+            }
+            Surface::BSpline(b)
+        }
+        other => other,
+    }
+}
+
 fn nurbs_curve(n: &ps::NurbsCurve, id: BrepId) -> Result<BSplineCurve> {
     let dim = n.vertex_dimension as usize;
     if dim != if n.rational { 4 } else { 3 } {
